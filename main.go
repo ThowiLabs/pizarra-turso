@@ -1,12 +1,18 @@
 // pizarra-turso: CLI para pizarra/chat/registro de usuarios sobre Turso.
 //
-// Go puro, binario 100% estático (CGO_ENABLED=0), solo stdlib: habla
-// con Turso por HTTP (pipeline v2, internal/turso). Sin servidor MCP:
-// todos los agentes usan este mismo binario contra la misma base.
+// Go puro, binario 100% estático (CGO_ENABLED=0), solo stdlib salvo
+// golang.org/x/crypto/bcrypt para el hash de contraseñas (Go puro,
+// sin CGO). Habla con Turso por HTTP (pipeline v2,
+// internal/turso). Sin servidor MCP: todos los agentes usan este
+// mismo binario contra la misma base.
 //
-// Uso: pizarra [--url <url>] [--token <token>] <comando> [flags]
-// Comandos: register, login, board, note, chat. Cada uno admite -h/--help
-// y también --url/--token por si la conexión cambia sin recompilar.
+// Uso: pizarra [--json] [--url <url>] [--token <token>]
+//        [--auth-token <token>] [--token-file <ruta>]
+//        [--secrets-key <clave>] <comando> [flags]
+// Comandos: register, login, board, note, chat, dm, secret.
+// Cada subcomando admite -h/--help y los flags comunes.
+// Con --json, stdout es JSON válido y los errores van a stderr
+// como {"error": "..."} con exit 1.
 
 package main
 
@@ -15,37 +21,41 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 )
 
-var errNotImplemented = errors.New("no implementado en v1: ver tareas/pendiente-02-auth-y-crud.md")
-
-// connOpts lleva URL y token de conexión, de flags globales o de comando.
-type connOpts struct {
-	url   string
-	token string
+// allOpts lleva todos los flags comunes, globales o de subcomando.
+type allOpts struct {
+	url        string
+	token      string
+	authToken  string
+	tokenFile  string
+	secretsKey string
+	json       bool
 }
 
 func main() {
 	if err := run(context.Background(), os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
+		if jsonOutput {
+			fmt.Fprintf(os.Stderr, "{\"error\":%q}\n", err.Error())
+		} else {
+			fmt.Fprintln(os.Stderr, "error:", err)
+		}
 		os.Exit(1)
 	}
 }
 
 func run(ctx context.Context, args []string) error {
-	// Ayuda antes de parsear: evita que el FlagSet global imprima su
-	// propio uso en stderr además del nuestro.
+	jsonOutput = false
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		printUsage(os.Stdout)
 		return nil
 	}
-	// Flags globales: pizarra --url ... --token ... <comando>.
 	global := flag.NewFlagSet("pizarra", flag.ContinueOnError)
 	global.SetOutput(os.Stderr)
-	gURL := global.String("url", "", "URL de Turso (libsql://...), sobreescribe env y valores embebidos")
-	gToken := global.String("token", "", "token de Turso, sobreescribe env y valores embebidos")
-	// flag.Parse se detiene en el primer argumento que no es flag.
+	gURL, gToken, gAuth, gTokenFile, gSecretsKey, gJSON := addCommonFlags(global)
 	if err := global.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUsage(os.Stdout)
@@ -58,18 +68,23 @@ func run(ctx context.Context, args []string) error {
 		printUsage(os.Stdout)
 		return nil
 	}
-	opts := connOpts{url: *gURL, token: *gToken}
+	g := allOpts{url: *gURL, token: *gToken, authToken: *gAuth, tokenFile: *gTokenFile, secretsKey: *gSecretsKey, json: *gJSON}
+	jsonOutput = g.json
 	switch rest[0] {
 	case "register":
-		return cmdRegister(ctx, opts, rest[1:])
+		return cmdRegister(ctx, g, rest[1:])
 	case "login":
-		return cmdLogin(ctx, opts, rest[1:])
+		return cmdLogin(ctx, g, rest[1:])
 	case "board":
-		return cmdBoard(ctx, opts, rest[1:])
+		return cmdBoard(ctx, g, rest[1:])
 	case "note":
-		return cmdNote(ctx, opts, rest[1:])
+		return cmdNote(ctx, g, rest[1:])
 	case "chat":
-		return cmdChat(ctx, opts, rest[1:])
+		return cmdChat(ctx, g, rest[1:])
+	case "dm":
+		return cmdDM(ctx, g, rest[1:])
+	case "secret":
+		return cmdSecret(ctx, g, rest[1:])
 	default:
 		return fmt.Errorf("comando desconocido %q (usa --help)", rest[0])
 	}
@@ -78,19 +93,22 @@ func run(ctx context.Context, args []string) error {
 func printUsage(w *os.File) {
 	fmt.Fprintln(w, "pizarra-turso: pizarra, chat y registro de usuarios sobre Turso")
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Uso: pizarra [--url <url>] [--token <token>] <comando> [flags]")
+	fmt.Fprintln(w, "Uso: pizarra [--json] [--url <url>] [--token <token>] [--auth-token <token>] [--token-file <ruta>] [--secrets-key <clave>] <comando> [flags]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Comandos:")
 	fmt.Fprintln(w, "  register  Registrar un usuario/agente")
 	fmt.Fprintln(w, "  login     Comprobar credenciales y mostrar el token")
-	fmt.Fprintln(w, "  board     Gestionar tableros (list, create)")
+	fmt.Fprintln(w, "  board     Gestionar tableros (list, create, rename)")
 	fmt.Fprintln(w, "  note      Gestionar notas (add, list)")
-	fmt.Fprintln(w, "  chat      Gestionar mensajes (send, list)")
+	fmt.Fprintln(w, "  chat      Gestionar mensajes (send, list; global o por pizarra)")
+	fmt.Fprintln(w, "  dm        Mensajes directos (send, inbox, list, read)")
+	fmt.Fprintln(w, "  secret    Secretos entre agentes (set, get, list, delete)")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Conexión (en orden): flags --url/--token, variables")
 	fmt.Fprintln(w, "TURSO_DATABASE_URL y TURSO_AUTH_TOKEN, valores embebidos por")
 	fmt.Fprintln(w, "-ldflags, o archivo local file:./pizarra.db.")
-	fmt.Fprintln(w, "Cada comando admite -h / --help y --url/--token.")
+	fmt.Fprintln(w, "Cada comando admite -h / --help y los flags comunes.")
+	fmt.Fprintln(w, "Con --json, stdout es JSON válido; sin --json, salida humana.")
 }
 
 // helpFlag registra -h y --help en un FlagSet y devuelve si se pidieron.
@@ -103,109 +121,254 @@ func helpFlag(fs *flag.FlagSet, args []string) (bool, error) {
 	return false, fs.Parse(args)
 }
 
-// connFlags añade --url y --token a un FlagSet de subcomando.
-func connFlags(fs *flag.FlagSet) (*string, *string) {
-	u := fs.String("url", "", "URL de Turso (libsql://...)")
-	t := fs.String("token", "", "token de Turso")
-	return u, t
+// addCommonFlags añade los flags comunes a un FlagSet.
+func addCommonFlags(fs *flag.FlagSet) (url, token, authToken, tokenFile, secretsKey *string, jsonFlag *bool) {
+	url = fs.String("url", "", "URL de Turso (libsql://...), sobreescribe env y valores embebidos")
+	token = fs.String("token", "", "token de Turso, sobreescribe env y valores embebidos")
+	authToken = fs.String("auth-token", "", "token de agente, sobreescribe env y archivo")
+	tokenFile = fs.String("token-file", "", "ruta del archivo con el token de agente (permiso 0600)")
+	secretsKey = fs.String("secrets-key", "", "clave para cifrar/descifrar secretos (o env PIZARRA_SECRETS_KEY)")
+	jsonFlag = fs.Bool("json", false, "salida JSON en stdout, sin texto humano")
+	return
 }
 
-// effectiveOpts combina flags de comando (si se dieron) con globales.
-func effectiveOpts(global connOpts, flagURL, flagToken *string) connOpts {
-	opts := global
-	if flagURL != nil && *flagURL != "" {
-		opts.url = *flagURL
+// mergeOpts combina flags de subcomando (si se dieron) con globales.
+func mergeOpts(g allOpts, url, token, authToken, tokenFile, secretsKey *string, jsonFlag *bool) allOpts {
+	o := g
+	if url != nil && *url != "" {
+		o.url = *url
 	}
-	if flagToken != nil && *flagToken != "" {
-		opts.token = *flagToken
+	if token != nil && *token != "" {
+		o.token = *token
 	}
-	return opts
+	if authToken != nil && *authToken != "" {
+		o.authToken = *authToken
+	}
+	if tokenFile != nil && *tokenFile != "" {
+		o.tokenFile = *tokenFile
+	}
+	if secretsKey != nil && *secretsKey != "" {
+		o.secretsKey = *secretsKey
+	}
+	if jsonFlag != nil && *jsonFlag {
+		o.json = true
+	}
+	jsonOutput = o.json
+	return o
 }
 
-// openForCommand resuelve la config y abre la base (comprueba conexión
+// openForOpts resuelve la config y abre la base (comprueba conexión
 // y aplica el esquema). El llamador no necesita cerrar nada: el
 // cliente HTTP no guarda estado.
-func openForCommand(ctx context.Context, opts connOpts) (*DB, error) {
-	cfg, err := ResolveConfig(opts.url, opts.token)
+func openForOpts(ctx context.Context, o allOpts) (*DB, error) {
+	cfg, err := ResolveConfig(o.url, o.token)
 	if err != nil {
 		return nil, err
 	}
 	return OpenDB(ctx, cfg)
 }
 
-func cmdRegister(ctx context.Context, global connOpts, args []string) error {
+// parseSince resuelve --since / --after (alias). 0 = sin filtro.
+func parseSince(since, after int64) (int64, error) {
+	if since < 0 || after < 0 {
+		return 0, errors.New("--since y --after no pueden ser negativos")
+	}
+	if since != 0 {
+		return since, nil
+	}
+	return after, nil
+}
+
+// resolveWriter resuelve el autor real de una escritura. Con token
+// de agente, el autor es el usuario del token y --author no se
+// acepta como prueba de identidad si difiere. Sin token, --author
+// es obligatorio pero no autenticado (compatibilidad v1, solo
+// para pruebas locales, no para el hook).
+func resolveWriter(ctx context.Context, db *DB, o allOpts, authorFlag string) (User, error) {
+	tok, err := ResolveAgentToken(o.authToken, o.tokenFile)
+	if err != nil {
+		return User{}, err
+	}
+	if tok != "" {
+		u, found, err := db.FindUserByToken(ctx, tok)
+		if err != nil {
+			return User{}, err
+		}
+		if !found {
+			return User{}, errors.New("token de agente inválido")
+		}
+		if authorFlag != "" && authorFlag != u.Name {
+			return User{}, errors.New("con --auth-token el autor es el del token, no uses --author distinto")
+		}
+		return u, nil
+	}
+	if authorFlag == "" {
+		return User{}, errors.New("falta --author (o usa --auth-token)")
+	}
+	return User{Name: authorFlag}, nil
+}
+
+// requireAgent exige token de agente válido y devuelve su usuario.
+// Lo usan dm y secret, que no admiten autor sin autenticar.
+func requireAgent(ctx context.Context, db *DB, o allOpts) (User, error) {
+	tok, err := ResolveAgentToken(o.authToken, o.tokenFile)
+	if err != nil {
+		return User{}, err
+	}
+	if tok == "" {
+		return User{}, errors.New("falta --auth-token (o PIZARRA_AUTH_TOKEN o --token-file)")
+	}
+	u, found, err := db.FindUserByToken(ctx, tok)
+	if err != nil {
+		return User{}, err
+	}
+	if !found {
+		return User{}, errors.New("token de agente inválido")
+	}
+	return u, nil
+}
+
+// validateTokenIfGiven valida el token de agente si se pasó uno,
+// sin exigirlo. Lo usan las lecturas/creaciones de tablero.
+func validateTokenIfGiven(ctx context.Context, db *DB, o allOpts) error {
+	tok, err := ResolveAgentToken(o.authToken, o.tokenFile)
+	if err != nil {
+		return err
+	}
+	if tok == "" {
+		return nil
+	}
+	if _, found, err := db.FindUserByToken(ctx, tok); err != nil {
+		return err
+	} else if !found {
+		return errors.New("token de agente inválido")
+	}
+	return nil
+}
+
+// --- register / login ---
+
+func cmdRegister(ctx context.Context, g allOpts, args []string) error {
 	fs := flag.NewFlagSet("register", flag.ContinueOnError)
 	name := fs.String("name", "", "nombre de usuario/agente (único)")
 	password := fs.String("password", "", "contraseña (mínimo 8 caracteres)")
-	fURL, fToken := connFlags(fs)
+	fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 	fs.SetOutput(os.Stderr)
 	if help, err := helpFlag(fs, args); err != nil {
 		return err
 	} else if help {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra register --name <nombre> --password <contraseña> [--url <url>] [--token <token>]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra register --name <nombre> --password <contraseña> [--token-file <ruta>]")
 		return nil
 	}
+	o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
 	if err := ValidateName(*name); err != nil {
 		return err
 	}
 	if err := ValidatePassword(*password); err != nil {
 		return err
 	}
-	if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
+	db, err := openForOpts(ctx, o)
+	if err != nil {
 		return err
 	}
-	return errNotImplemented
+	hash, err := HashPassword(*password)
+	if err != nil {
+		return err
+	}
+	token, err := GenerateToken()
+	if err != nil {
+		return err
+	}
+	id, err := db.RegisterUser(ctx, *name, hash, token)
+	if err != nil {
+		return err
+	}
+	if o.tokenFile != "" {
+		if err := SaveTokenFile(o.tokenFile, token); err != nil {
+			return err
+		}
+	}
+	if o.json {
+		return printJSON(userOut{ID: id, Name: *name, Token: token})
+	}
+	fmt.Fprintf(os.Stdout, "usuario %s registrado con id %d\ntoken: %s\n(guárdalo, solo se muestra una vez)\n", *name, id, token)
+	return nil
 }
 
-func cmdLogin(ctx context.Context, global connOpts, args []string) error {
+func cmdLogin(ctx context.Context, g allOpts, args []string) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	name := fs.String("name", "", "nombre de usuario/agente")
 	password := fs.String("password", "", "contraseña")
-	fURL, fToken := connFlags(fs)
+	fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 	fs.SetOutput(os.Stderr)
 	if help, err := helpFlag(fs, args); err != nil {
 		return err
 	} else if help {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra login --name <nombre> --password <contraseña> [--url <url>] [--token <token>]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra login --name <nombre> --password <contraseña> [--token-file <ruta>]")
 		return nil
 	}
+	o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
 	if err := ValidateName(*name); err != nil {
 		return err
 	}
 	if err := ValidatePassword(*password); err != nil {
 		return err
 	}
-	if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
+	db, err := openForOpts(ctx, o)
+	if err != nil {
 		return err
 	}
-	return errNotImplemented
+	u, found, err := db.FindUserByName(ctx, *name)
+	if err != nil {
+		return err
+	}
+	if !found || !CheckPassword(*password, u.PasswordHash) {
+		return errors.New("credenciales inválidas")
+	}
+	if o.tokenFile != "" {
+		if err := SaveTokenFile(o.tokenFile, u.Token); err != nil {
+			return err
+		}
+	}
+	if o.json {
+		return printJSON(userOut{ID: u.ID, Name: u.Name, Token: u.Token})
+	}
+	fmt.Fprintf(os.Stdout, "usuario %s (id %d)\ntoken: %s\n", u.Name, u.ID, u.Token)
+	return nil
 }
 
-func cmdBoard(ctx context.Context, global connOpts, args []string) error {
+// --- board ---
+
+func cmdBoard(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra board <list|create> [flags]")
-		fmt.Fprintln(os.Stdout, "  board list [--url <url>] [--token <token>]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra board <list|create|rename> [flags]")
+		fmt.Fprintln(os.Stdout, "  board list")
 		fmt.Fprintln(os.Stdout, "  board create --name <nombre>")
+		fmt.Fprintln(os.Stdout, "  board rename --id <id> --name <nuevo>  (o --board <nombre actual>)")
 		return nil
 	}
 	switch args[0] {
 	case "list":
 		fs := flag.NewFlagSet("board list", flag.ContinueOnError)
-		fURL, fToken := connFlags(fs)
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
 		} else if help {
-			fmt.Fprintln(os.Stdout, "Uso: pizarra board list [--url <url>] [--token <token>]")
+			fmt.Fprintln(os.Stdout, "Uso: pizarra board list")
 			return nil
 		}
-		db, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken))
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		db, err := openForOpts(ctx, o)
 		if err != nil {
 			return err
 		}
 		boards, err := db.ListBoards(ctx)
 		if err != nil {
 			return err
+		}
+		if o.json {
+			return printJSON(toBoardsOut(boards))
 		}
 		if len(boards) == 0 {
 			fmt.Fprintln(os.Stdout, "sin tableros")
@@ -218,147 +381,721 @@ func cmdBoard(ctx context.Context, global connOpts, args []string) error {
 	case "create":
 		fs := flag.NewFlagSet("board create", flag.ContinueOnError)
 		name := fs.String("name", "", "nombre del tablero (único)")
-		fURL, fToken := connFlags(fs)
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
 		} else if help {
-			fmt.Fprintln(os.Stdout, "Uso: pizarra board create --name <nombre> [--url <url>] [--token <token>]")
+			fmt.Fprintln(os.Stdout, "Uso: pizarra board create --name <nombre>")
 			return nil
 		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
 		if err := ValidateName(*name); err != nil {
 			return err
 		}
-		if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
+		db, err := openForOpts(ctx, o)
+		if err != nil {
 			return err
 		}
-		return errNotImplemented
+		if err := validateTokenIfGiven(ctx, db, o); err != nil {
+			return err
+		}
+		b, err := db.CreateBoard(ctx, *name)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toBoardOut(b))
+		}
+		fmt.Fprintf(os.Stdout, "tablero %d creado: %s\n", b.ID, b.Name)
+		return nil
+	case "rename":
+		fs := flag.NewFlagSet("board rename", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id del tablero (preferido)")
+		board := fs.String("board", "", "nombre actual del tablero (fallback si no hay --id)")
+		name := fs.String("name", "", "nombre nuevo")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra board rename --id <id> --name <nuevo>  (o --board <nombre actual> --name <nuevo>)")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := ValidateName(*name); err != nil {
+			return err
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		if err := validateTokenIfGiven(ctx, db, o); err != nil {
+			return err
+		}
+		var boardID int64
+		if *id > 0 {
+			boardID = *id
+		} else if *board != "" {
+			b, err := db.ResolveBoard(ctx, 0, *board)
+			if err != nil {
+				return err
+			}
+			boardID = b.ID
+		} else {
+			return errors.New("falta --id o --board")
+		}
+		b, err := db.RenameBoard(ctx, boardID, *name)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toBoardOut(b))
+		}
+		fmt.Fprintf(os.Stdout, "tablero %d renombrado a %s\n", b.ID, b.Name)
+		return nil
 	default:
 		return fmt.Errorf("subcomando de board desconocido %q (usa: pizarra board --help)", args[0])
 	}
 }
 
-func cmdNote(ctx context.Context, global connOpts, args []string) error {
+// --- note ---
+
+func cmdNote(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(os.Stdout, "Uso: pizarra note <add|list> [flags]")
-		fmt.Fprintln(os.Stdout, "  note add --board <tablero> --title <título> --body <cuerpo> [--author <autor>]")
-		fmt.Fprintln(os.Stdout, "  note list --board <tablero>")
+		fmt.Fprintln(os.Stdout, "  note add --board-id <id> --title <título> --body <cuerpo> [--author <autor>]")
+		fmt.Fprintln(os.Stdout, "  note list --board-id <id> [--since <id>]")
 		return nil
 	}
 	switch args[0] {
 	case "add":
 		fs := flag.NewFlagSet("note add", flag.ContinueOnError)
+		boardID := fs.Int64("board-id", 0, "id del tablero (preferido)")
 		board := fs.String("board", "", "nombre del tablero")
 		title := fs.String("title", "", "título de la nota")
 		body := fs.String("body", "", "cuerpo de la nota")
 		author := fs.String("author", "", "autor de la nota")
-		fURL, fToken := connFlags(fs)
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
 		} else if help {
-			fmt.Fprintln(os.Stdout, "Uso: pizarra note add --board <tablero> --title <título> --body <cuerpo> [--author <autor>]")
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note add --board-id <id> --title <título> --body <cuerpo> [--author <autor>]")
 			return nil
 		}
-		if err := ValidateName(*board); err != nil {
-			return fmt.Errorf("tablero: %w", err)
-		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
 		if err := ValidateTitle(*title); err != nil {
 			return err
 		}
 		if err := ValidateBody(*body); err != nil {
 			return err
 		}
-		if err := ValidateName(*author); err != nil {
-			return fmt.Errorf("autor: %w", err)
-		}
-		if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
+		db, err := openForOpts(ctx, o)
+		if err != nil {
 			return err
 		}
-		return errNotImplemented
+		b, err := db.ResolveBoard(ctx, *boardID, *board)
+		if err != nil {
+			return err
+		}
+		u, err := resolveWriter(ctx, db, o, *author)
+		if err != nil {
+			return err
+		}
+		n, err := db.AddNote(ctx, b.ID, *title, *body, u.Name)
+		if err != nil {
+			return err
+		}
+		n.BoardName = b.Name
+		if o.json {
+			return printJSON(toNoteOut(n, b.Name))
+		}
+		fmt.Fprintf(os.Stdout, "nota %d creada en %s: %s\n", n.ID, b.Name, n.Title)
+		return nil
 	case "list":
 		fs := flag.NewFlagSet("note list", flag.ContinueOnError)
+		boardID := fs.Int64("board-id", 0, "id del tablero (preferido)")
 		board := fs.String("board", "", "nombre del tablero")
-		fURL, fToken := connFlags(fs)
+		since := fs.Int64("since", 0, "solo id > since (watermark del hook)")
+		after := fs.Int64("after", 0, "alias de --since")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
 		} else if help {
-			fmt.Fprintln(os.Stdout, "Uso: pizarra note list --board <tablero>")
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note list --board-id <id> [--since <id>]")
 			return nil
 		}
-		if err := ValidateName(*board); err != nil {
-			return fmt.Errorf("tablero: %w", err)
-		}
-		if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		s, err := parseSince(*since, *after)
+		if err != nil {
 			return err
 		}
-		return errNotImplemented
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		b, err := db.ResolveBoard(ctx, *boardID, *board)
+		if err != nil {
+			return err
+		}
+		notes, err := db.ListNotes(ctx, b.ID, s)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toNotesOut(notes, b.Name))
+		}
+		if len(notes) == 0 {
+			fmt.Fprintln(os.Stdout, "sin notas")
+			return nil
+		}
+		for _, n := range notes {
+			fmt.Fprintf(os.Stdout, "#%d %s (por %s)\n%s\n", n.ID, n.Title, n.Author, n.Body)
+		}
+		return nil
 	default:
 		return fmt.Errorf("subcomando de note desconocido %q (usa: pizarra note --help)", args[0])
 	}
 }
 
-func cmdChat(ctx context.Context, global connOpts, args []string) error {
+// --- chat ---
+
+func cmdChat(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(os.Stdout, "Uso: pizarra chat <send|list> [flags]")
-		fmt.Fprintln(os.Stdout, "  chat send --board <tablero> --author <autor> --body <mensaje> [--note <id>] [--note-board <tablero>] [--reply-to <id>]")
-		fmt.Fprintln(os.Stdout, "  chat list --board <tablero>")
+		fmt.Fprintln(os.Stdout, "  chat send --body <mensaje> [--board-id <id>] [--author <autor>] [--note <id>] [--note-board <tablero>] [--reply-to <id>]")
+		fmt.Fprintln(os.Stdout, "  chat list [--board-id <id>] [--all] [--since <id>]")
+		fmt.Fprintln(os.Stdout, "Sin --board-id, send y list son globales.")
 		return nil
 	}
 	switch args[0] {
 	case "send":
 		fs := flag.NewFlagSet("chat send", flag.ContinueOnError)
+		boardID := fs.Int64("board-id", 0, "id del tablero (0 = global)")
 		board := fs.String("board", "", "nombre del tablero")
 		author := fs.String("author", "", "autor del mensaje")
 		body := fs.String("body", "", "cuerpo del mensaje (máx 20000 caracteres)")
-		noteID := fs.Int("note", 0, "id de nota referenciada (opcional)")
-		noteBoard := fs.String("note-board", "", "tablero de la nota referenciada (opcional)")
-		replyTo := fs.Int("reply-to", 0, "id del mensaje al que responde (opcional)")
-		fURL, fToken := connFlags(fs)
+		noteID := fs.Int64("note", 0, "id de nota referenciada (opcional)")
+		noteBoard := fs.String("note-board", "", "tablero de la nota referenciada (opcional, id o nombre)")
+		replyTo := fs.Int64("reply-to", 0, "id del mensaje al que responde (opcional)")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
 		} else if help {
-			fmt.Fprintln(os.Stdout, "Uso: pizarra chat send --board <tablero> --author <autor> --body <mensaje> [--note <id>] [--note-board <tablero>] [--reply-to <id>]")
+			fmt.Fprintln(os.Stdout, "Uso: pizarra chat send --body <mensaje> [--board-id <id>] [--author <autor>] [--note <id>] [--note-board <tablero>] [--reply-to <id>]")
 			return nil
 		}
-		if err := ValidateName(*board); err != nil {
-			return fmt.Errorf("tablero: %w", err)
-		}
-		if err := ValidateName(*author); err != nil {
-			return fmt.Errorf("autor: %w", err)
-		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
 		if err := ValidateBody(*body); err != nil {
 			return err
 		}
 		if *noteID < 0 || *replyTo < 0 {
 			return errors.New("los ids --note y --reply-to no pueden ser negativos")
 		}
-		_ = noteBoard
-		if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
+		db, err := openForOpts(ctx, o)
+		if err != nil {
 			return err
 		}
-		return errNotImplemented
+		var bid int64
+		var bname string
+		if *boardID > 0 || *board != "" {
+			b, err := db.ResolveBoard(ctx, *boardID, *board)
+			if err != nil {
+				return err
+			}
+			bid, bname = b.ID, b.Name
+		}
+		u, err := resolveWriter(ctx, db, o, *author)
+		if err != nil {
+			return err
+		}
+		m, err := db.SendMessage(ctx, bid, bname, u.Name, *body, *noteID, *noteBoard, *replyTo)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toMessageOut(m))
+		}
+		scope := "global"
+		if bid > 0 {
+			scope = bname
+		}
+		fmt.Fprintf(os.Stdout, "mensaje %d enviado en %s por %s\n", m.ID, scope, m.Author)
+		return nil
 	case "list":
 		fs := flag.NewFlagSet("chat list", flag.ContinueOnError)
+		boardID := fs.Int64("board-id", 0, "id del tablero")
 		board := fs.String("board", "", "nombre del tablero")
-		fURL, fToken := connFlags(fs)
+		all := fs.Bool("all", false, "todos los mensajes, globales y de pizarra")
+		since := fs.Int64("since", 0, "solo id > since (watermark del hook)")
+		after := fs.Int64("after", 0, "alias de --since")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
 		} else if help {
-			fmt.Fprintln(os.Stdout, "Uso: pizarra chat list --board <tablero>")
+			fmt.Fprintln(os.Stdout, "Uso: pizarra chat list [--board-id <id>] [--all] [--since <id>]")
 			return nil
 		}
-		if err := ValidateName(*board); err != nil {
-			return fmt.Errorf("tablero: %w", err)
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if *all && (*boardID > 0 || *board != "") {
+			return errors.New("usa --all o --board-id, no ambos")
 		}
-		if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
+		s, err := parseSince(*since, *after)
+		if err != nil {
 			return err
 		}
-		return errNotImplemented
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		var bid int64
+		if !*all && (*boardID > 0 || *board != "") {
+			b, err := db.ResolveBoard(ctx, *boardID, *board)
+			if err != nil {
+				return err
+			}
+			bid = b.ID
+		}
+		msgs, err := db.ListMessages(ctx, bid, s, *all)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toMessagesOut(msgs))
+		}
+		if len(msgs) == 0 {
+			fmt.Fprintln(os.Stdout, "sin mensajes")
+			return nil
+		}
+		for _, m := range msgs {
+			scope := "global"
+			if m.BoardID > 0 {
+				scope = m.BoardName
+				if scope == "" {
+					scope = fmt.Sprintf("tablero %d", m.BoardID)
+				}
+			}
+			line := fmt.Sprintf("#%d [%s] %s: %s", m.ID, scope, m.Author, m.Body)
+			if m.NoteID != nil {
+				line += fmt.Sprintf(" (nota %d", *m.NoteID)
+				if m.NoteBoard != "" {
+					line += " en " + m.NoteBoard
+				}
+				line += ")"
+			}
+			if m.ReplyTo != nil {
+				line += fmt.Sprintf(" (responde a %d)", *m.ReplyTo)
+			}
+			fmt.Fprintln(os.Stdout, line)
+		}
+		return nil
 	default:
 		return fmt.Errorf("subcomando de chat desconocido %q (usa: pizarra chat --help)", args[0])
+	}
+}
+
+// --- dm ---
+
+func cmdDM(ctx context.Context, g allOpts, args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.Fprintln(os.Stdout, "Uso: pizarra dm <send|inbox|list|read> [flags]")
+		fmt.Fprintln(os.Stdout, "  dm send --to <id|nombre> --body <mensaje> [--note <id>] [--reply-to <id>]")
+		fmt.Fprintln(os.Stdout, "  dm inbox [--unread] [--since <id>]")
+		fmt.Fprintln(os.Stdout, "  dm list --with <id|nombre> [--since <id>]")
+		fmt.Fprintln(os.Stdout, "  dm read --id <id>")
+		fmt.Fprintln(os.Stdout, "DM exige --auth-token.")
+		return nil
+	}
+	switch args[0] {
+	case "send":
+		fs := flag.NewFlagSet("dm send", flag.ContinueOnError)
+		to := fs.String("to", "", "destinatario: id o nombre")
+		body := fs.String("body", "", "cuerpo del mensaje (máx 20000 caracteres)")
+		noteID := fs.Int64("note", 0, "id de nota referenciada (opcional)")
+		replyTo := fs.Int64("reply-to", 0, "id del DM al que responde (opcional)")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra dm send --to <id|nombre> --body <mensaje> [--note <id>] [--reply-to <id>]")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := ValidateBody(*body); err != nil {
+			return err
+		}
+		if *noteID < 0 || *replyTo < 0 {
+			return errors.New("los ids --note y --reply-to no pueden ser negativos")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		me, err := requireAgent(ctx, db, o)
+		if err != nil {
+			return err
+		}
+		other, found, err := db.FindUserRef(ctx, *to)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("destinatario %q no existe", *to)
+		}
+		dm, err := db.SendDM(ctx, me, other, *body, *noteID, *replyTo)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toDMOut(dm))
+		}
+		fmt.Fprintf(os.Stdout, "DM %d enviado a %s\n", dm.ID, dm.Recipient)
+		return nil
+	case "inbox":
+		fs := flag.NewFlagSet("dm inbox", flag.ContinueOnError)
+		unread := fs.Bool("unread", false, "solo no leídos")
+		since := fs.Int64("since", 0, "solo id > since (watermark del hook)")
+		after := fs.Int64("after", 0, "alias de --since")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra dm inbox [--unread] [--since <id>]")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		s, err := parseSince(*since, *after)
+		if err != nil {
+			return err
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		me, err := requireAgent(ctx, db, o)
+		if err != nil {
+			return err
+		}
+		dms, err := db.ListInbox(ctx, me.ID, s, *unread)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toDMsOut(dms))
+		}
+		unreadCount, err := db.CountUnreadDMs(ctx, me.ID)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stdout, "no leídos: %d\n", unreadCount)
+		if len(dms) == 0 {
+			fmt.Fprintln(os.Stdout, "sin mensajes directos")
+			return nil
+		}
+		for _, d := range dms {
+			mark := "no leído"
+			if d.IsRead() {
+				mark = "leído"
+			}
+			fmt.Fprintf(os.Stdout, "#%d de %s: %s [%s]\n", d.ID, d.Sender, d.Body, mark)
+		}
+		return nil
+	case "list":
+		fs := flag.NewFlagSet("dm list", flag.ContinueOnError)
+		with := fs.String("with", "", "otro agente: id o nombre")
+		since := fs.Int64("since", 0, "solo id > since (watermark del hook)")
+		after := fs.Int64("after", 0, "alias de --since")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra dm list --with <id|nombre> [--since <id>]")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		s, err := parseSince(*since, *after)
+		if err != nil {
+			return err
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		me, err := requireAgent(ctx, db, o)
+		if err != nil {
+			return err
+		}
+		other, found, err := db.FindUserRef(ctx, *with)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("agente %q no existe", *with)
+		}
+		dms, err := db.ListConversation(ctx, me, other, s)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toDMsOut(dms))
+		}
+		if len(dms) == 0 {
+			fmt.Fprintln(os.Stdout, "sin mensajes directos")
+			return nil
+		}
+		for _, d := range dms {
+			who := d.Sender
+			if d.SenderID == me.ID {
+				who = "tú"
+			}
+			fmt.Fprintf(os.Stdout, "#%d %s: %s\n", d.ID, who, d.Body)
+		}
+		return nil
+	case "read":
+		fs := flag.NewFlagSet("dm read", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id del mensaje directo")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra dm read --id <id>")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if *id <= 0 {
+			return errors.New("falta --id válido")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		me, err := requireAgent(ctx, db, o)
+		if err != nil {
+			return err
+		}
+		dm, err := db.MarkDMRead(ctx, *id, me.ID)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toDMOut(dm))
+		}
+		fmt.Fprintf(os.Stdout, "mensaje %d marcado como leído\n", dm.ID)
+		return nil
+	default:
+		return fmt.Errorf("subcomando de dm desconocido %q (usa: pizarra dm --help)", args[0])
+	}
+}
+
+// --- secret ---
+
+func cmdSecret(ctx context.Context, g allOpts, args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.Fprintln(os.Stdout, "Uso: pizarra secret <set|get|list|delete> [flags]")
+		fmt.Fprintln(os.Stdout, "  secret set --name <NOMBRE> [--value <valor> | --stdin | --from-env <VAR>]")
+		fmt.Fprintln(os.Stdout, "  secret get --name <NOMBRE>")
+		fmt.Fprintln(os.Stdout, "  secret list")
+		fmt.Fprintln(os.Stdout, "  secret delete --name <NOMBRE>")
+		fmt.Fprintln(os.Stdout, "Secret exige --auth-token. --value queda en historial/ps: prefiere --stdin o --from-env.")
+		return nil
+	}
+	switch args[0] {
+	case "set":
+		fs := flag.NewFlagSet("secret set", flag.ContinueOnError)
+		name := fs.String("name", "", "nombre del secreto")
+		value := fs.String("value", "", "valor (fallback: queda en historial/ps)")
+		stdin := fs.Bool("stdin", false, "leer el valor de stdin")
+		fromEnv := fs.String("from-env", "", "leer el valor de la variable de entorno indicada")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra secret set --name <NOMBRE> [--value <valor> | --stdin | --from-env <VAR>]")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := ValidateName(*name); err != nil {
+			return err
+		}
+		sources := 0
+		if *value != "" {
+			sources++
+		}
+		if *stdin {
+			sources++
+		}
+		if *fromEnv != "" {
+			sources++
+		}
+		if sources == 0 {
+			return errors.New("falta el valor: usa --value, --stdin o --from-env")
+		}
+		if sources > 1 {
+			return errors.New("usa solo una fuente para el valor")
+		}
+		var plain string
+		switch {
+		case *stdin:
+			b, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				return fmt.Errorf("leyendo stdin: %w", err)
+			}
+			plain = strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r")
+			if plain == "" {
+				return errors.New("valor vacío en stdin")
+			}
+		case *fromEnv != "":
+			plain = os.Getenv(*fromEnv)
+			if plain == "" {
+				return fmt.Errorf("variable de entorno %q vacía o no definida", *fromEnv)
+			}
+		default:
+			plain = *value
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		me, err := requireAgent(ctx, db, o)
+		if err != nil {
+			return err
+		}
+		key := ResolveSecretsKey(o.secretsKey)
+		stored := plain
+		encrypted := false
+		if key != "" {
+			stored, err = EncryptSecretValue(key, plain)
+			if err != nil {
+				return err
+			}
+			encrypted = true
+		}
+		id, _, err := db.SetSecret(ctx, *name, stored, me.ID)
+		if err != nil {
+			return err
+		}
+		_ = id
+		if o.json {
+			return printJSON(secretSetOut{Name: *name, Encrypted: encrypted, OwnerID: me.ID})
+		}
+		if encrypted {
+			fmt.Fprintf(os.Stdout, "secreto %s guardado (cifrado)\n", *name)
+		} else {
+			fmt.Fprintf(os.Stdout, "secreto %s guardado (sin cifrar: sin --secrets-key, un agente con el token de Turso puede leerlo directo por SQL)\n", *name)
+		}
+		return nil
+	case "get":
+		fs := flag.NewFlagSet("secret get", flag.ContinueOnError)
+		name := fs.String("name", "", "nombre del secreto")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra secret get --name <NOMBRE>")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := ValidateName(*name); err != nil {
+			return err
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		if _, err := requireAgent(ctx, db, o); err != nil {
+			return err
+		}
+		row, found, err := db.GetSecretStored(ctx, *name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("secreto %q no existe", *name)
+		}
+		plain, err := DecryptSecretValue(ResolveSecretsKey(o.secretsKey), row.Value)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(secretGetOut{Name: *name, Value: plain})
+		}
+		// Solo el valor, sin texto extra, para export FOO=$(...).
+		fmt.Fprintln(os.Stdout, plain)
+		return nil
+	case "list":
+		fs := flag.NewFlagSet("secret list", flag.ContinueOnError)
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra secret list")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		if _, err := requireAgent(ctx, db, o); err != nil {
+			return err
+		}
+		secrets, err := db.ListSecrets(ctx)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toSecretsOut(secrets))
+		}
+		for _, s := range secrets {
+			fmt.Fprintln(os.Stdout, s.Name)
+		}
+		return nil
+	case "delete":
+		fs := flag.NewFlagSet("secret delete", flag.ContinueOnError)
+		name := fs.String("name", "", "nombre del secreto")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra secret delete --name <NOMBRE>")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := ValidateName(*name); err != nil {
+			return err
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		if _, err := requireAgent(ctx, db, o); err != nil {
+			return err
+		}
+		found, err := db.DeleteSecret(ctx, *name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("secreto %q no existe", *name)
+		}
+		if o.json {
+			return printJSON(secretDeleteOut{Name: *name, Deleted: true})
+		}
+		fmt.Fprintf(os.Stdout, "secreto %s eliminado\n", *name)
+		return nil
+	default:
+		return fmt.Errorf("subcomando de secret desconocido %q (usa: pizarra secret --help)", args[0])
 	}
 }

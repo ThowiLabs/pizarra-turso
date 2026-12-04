@@ -138,3 +138,22 @@ func TestClient_HTTPNoOK(t *testing.T) {
 		t.Errorf("se esperaba error HTTP 401, got %v", err)
 	}
 }
+
+func TestClient_ContadoresComoCadena(t *testing.T) {
+	// Turso devuelve last_insert_rowid como cadena en algunas
+	// respuestas (p. ej. INSERT ... SELECT); el cliente debe
+	// aceptar número y cadena sin fallar.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[],"affected_row_count":"3","last_insert_rowid":"0"}}}]}`))
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL, "token-de-prueba")
+	res, err := c.Execute(context.Background(), "INSERT INTO messages_new SELECT * FROM messages")
+	if err != nil {
+		t.Fatalf("Execute con contadores como cadena: %v", err)
+	}
+	if res.Affected != 3 || res.LastInsertID != 0 {
+		t.Errorf("contadores inesperados: %+v", res)
+	}
+}

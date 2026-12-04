@@ -1,0 +1,164 @@
+// Salida JSON para scripts y hooks.
+//
+// Con --json, stdout es siempre JSON válido: una lista es un array
+// (vacío = []), una acción es un objeto, y no hay texto humano
+// extra en stdout. Sin --json se mantiene la salida humana.
+// Los errores en modo JSON van a stderr como {"error": "..."} y
+// con exit 1 (lo hace main()); aquí solo se imprime JSON a stdout.
+
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+)
+
+// jsonOutput indica si la invocación actual pide JSON. Lo fija
+// run() al parsear --json global o de subcomando, y lo lee main()
+// para formatear los errores.
+var jsonOutput bool
+
+// printJSON escribe v como una línea JSON en stdout.
+func printJSON(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("codificando JSON: %w", err)
+	}
+	fmt.Fprintln(os.Stdout, string(b))
+	return nil
+}
+
+// --- objetos JSON estables ---
+
+type userOut struct {
+	ID    int64  `json:"id"`
+	Name  string `json:"name"`
+	Token string `json:"token"`
+}
+
+type boardOut struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	CreatedAt string `json:"created_at"`
+}
+
+type noteOut struct {
+	ID        int64  `json:"id"`
+	BoardID   int64  `json:"board_id"`
+	Board     string `json:"board,omitempty"`
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	Author    string `json:"author"`
+	CreatedAt string `json:"created_at"`
+}
+
+type messageOut struct {
+	ID        int64  `json:"id"`
+	BoardID   *int64 `json:"board_id"`
+	Board     string `json:"board,omitempty"`
+	Author    string `json:"author"`
+	Body      string `json:"body"`
+	NoteID    *int64 `json:"note_id"`
+	NoteBoard string `json:"note_board,omitempty"`
+	ReplyTo   *int64 `json:"reply_to"`
+	CreatedAt string `json:"created_at"`
+}
+
+type dmOut struct {
+	ID          int64  `json:"id"`
+	SenderID    int64  `json:"sender_id"`
+	Sender      string `json:"sender"`
+	RecipientID int64  `json:"recipient_id"`
+	Recipient   string `json:"recipient"`
+	Body        string `json:"body"`
+	NoteID      *int64 `json:"note_id"`
+	ReplyTo     *int64 `json:"reply_to"`
+	CreatedAt   string `json:"created_at"`
+	ReadAt      string `json:"read_at"`
+}
+
+type secretSetOut struct {
+	Name      string `json:"name"`
+	Encrypted bool   `json:"encrypted"`
+	OwnerID   int64  `json:"owner_id"`
+}
+
+type secretGetOut struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type secretOut struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	OwnerID   int64  `json:"owner_id"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+type secretDeleteOut struct {
+	Name    string `json:"name"`
+	Deleted bool   `json:"deleted"`
+}
+
+func toBoardOut(b Board) boardOut {
+	return boardOut{ID: b.ID, Name: b.Name, CreatedAt: b.CreatedAt}
+}
+
+func toBoardsOut(boards []Board) []boardOut {
+	out := make([]boardOut, 0, len(boards))
+	for _, b := range boards {
+		out = append(out, toBoardOut(b))
+	}
+	return out
+}
+
+func toNoteOut(n Note, boardName string) noteOut {
+	return noteOut{ID: n.ID, BoardID: n.BoardID, Board: boardName, Title: n.Title, Body: n.Body, Author: n.Author, CreatedAt: n.CreatedAt}
+}
+
+func toNotesOut(notes []Note, boardName string) []noteOut {
+	out := make([]noteOut, 0, len(notes))
+	for _, n := range notes {
+		out = append(out, toNoteOut(n, boardName))
+	}
+	return out
+}
+
+func toMessageOut(m Message) messageOut {
+	var boardID *int64
+	if m.BoardID > 0 {
+		v := m.BoardID
+		boardID = &v
+	}
+	return messageOut{ID: m.ID, BoardID: boardID, Board: m.BoardName, Author: m.Author, Body: m.Body, NoteID: m.NoteID, NoteBoard: m.NoteBoard, ReplyTo: m.ReplyTo, CreatedAt: m.CreatedAt}
+}
+
+func toMessagesOut(msgs []Message) []messageOut {
+	out := make([]messageOut, 0, len(msgs))
+	for _, m := range msgs {
+		out = append(out, toMessageOut(m))
+	}
+	return out
+}
+
+func toDMOut(d DirectMessage) dmOut {
+	return dmOut{ID: d.ID, SenderID: d.SenderID, Sender: d.Sender, RecipientID: d.RecipientID, Recipient: d.Recipient, Body: d.Body, NoteID: d.NoteID, ReplyTo: d.ReplyTo, CreatedAt: d.CreatedAt, ReadAt: d.ReadAt}
+}
+
+func toDMsOut(dms []DirectMessage) []dmOut {
+	out := make([]dmOut, 0, len(dms))
+	for _, d := range dms {
+		out = append(out, toDMOut(d))
+	}
+	return out
+}
+
+func toSecretsOut(secrets []Secret) []secretOut {
+	out := make([]secretOut, 0, len(secrets))
+	for _, s := range secrets {
+		out = append(out, secretOut{ID: s.ID, Name: s.Name, OwnerID: s.OwnerID, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt})
+	}
+	return out
+}

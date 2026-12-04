@@ -179,6 +179,33 @@ type pipelineResponse struct {
 	Results []pipelineResult `json:"results"`
 }
 
+// flexInt64 acepta un contador como número JSON o como cadena.
+// Turso devuelve last_insert_rowid como cadena en algunas
+// respuestas (p. ej. INSERT ... SELECT, que devuelve "0"), y
+// como número en otras; sin esto, json.Unmarshal falla en vivo.
+type flexInt64 int64
+
+func (f *flexInt64) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		*f = flexInt64(n)
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	*f = flexInt64(n)
+	return nil
+}
+
 type pipelineResult struct {
 	Type     string `json:"type"`
 	Response *struct {
@@ -188,9 +215,9 @@ type pipelineResult struct {
 				Name string `json:"name"`
 			} `json:"cols"`
 			Rows [][]Value `json:"rows"`
-			// Los contadores pueden venir como número JSON.
-			AffectedRowCount int64 `json:"affected_row_count"`
-			LastInsertRowID  int64 `json:"last_insert_rowid"`
+			// Los contadores pueden venir como número JSON o cadena.
+			AffectedRowCount flexInt64 `json:"affected_row_count"`
+			LastInsertRowID  flexInt64 `json:"last_insert_rowid"`
 		} `json:"result"`
 	} `json:"response"`
 	Error *struct {
@@ -254,7 +281,7 @@ func (c *Client) Execute(ctx context.Context, sql string, args ...any) (Result, 
 		return Result{}, fmt.Errorf("turso: resultado inesperado %q", first.Type)
 	}
 	r := first.Response.Result
-	out := Result{Affected: r.AffectedRowCount, LastInsertID: r.LastInsertRowID, Rows: r.Rows}
+	out := Result{Affected: int64(r.AffectedRowCount), LastInsertID: int64(r.LastInsertRowID), Rows: r.Rows}
 	for _, col := range r.Cols {
 		out.Cols = append(out.Cols, col.Name)
 	}

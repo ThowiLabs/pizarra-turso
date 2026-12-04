@@ -1,7 +1,8 @@
 # Tarea 01 — Esqueleto v1
 
-Estado: trabajo hecho en el árbol de trabajo, pendiente de revisión
-y commit en `main` (el commit lo hace el coordinador).
+Estado: completado 2026-12-04 (commits 8dee669 y c68bf51 en
+`main`). El esqueleto quedó sustituido por la tarea 02, que
+implementa todos los comandos de verdad.
 
 ## Alcance
 

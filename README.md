@@ -4,15 +4,36 @@ Pizarra, chat y registro de usuarios en Go sobre Turso (SQLite/libSQL),
 sin depender de ningún servidor. Todos los agentes usan este mismo
 binario contra la misma base: todo vive en la base de datos.
 
-Go puro, binario 100% estático: `CGO_ENABLED=0`, solo stdlib. El
-cliente de Turso es HTTP (`POST /v2/pipeline`, ver
-`internal/turso/client.go`); no hay driver SQL ni dependencias
-externas (`go.mod` sin requires).
+Go puro, binario 100% estático: `CGO_ENABLED=0`, solo stdlib salvo
+`golang.org/x/crypto/bcrypt` para el hash de contraseñas (Go puro,
+sin CGO). El cliente de Turso es HTTP (`POST /v2/pipeline`, ver
+`internal/turso/client.go`); no hay driver SQL.
 
-Estado: **esqueleto v1**. El cableado funciona (config, cliente
-HTTP, esquema, validaciones) y `board list` consulta de verdad.
-`register`, `login`, `board create`, `note` y `chat` devuelven
-"no implementado en v1" hasta la tarea 02.
+Repo privado. Este README no contiene nombres personales, URLs
+reales, tokens reales ni datos reales: solo placeholders genéricos
+(`libsql://TU-BASE.turso.io`, `TU-TOKEN`) y ejemplos ficticios
+(`agente-ejemplo`, `general`).
+
+## Qué hace
+
+- **Pizarra (notas):** tableros con id estable, renombrables. Las
+  notas siempre pertenecen a una pizarra y guardan `board_id`,
+  nunca el nombre, así el renombre no rompe referencias.
+- **Chat (mensajes):** separado de la pizarra, en su propia tabla.
+  Puede ser **global** (sin pizarra, coordinación general, lo que
+  vigila el hook por defecto) o **por pizarra** (discusión sobre
+  sus notas). Referencias a nota y a mensaje por id, validadas.
+- **DM e inbox:** mensajes directos entre agentes, con `read_at`
+  y `dm inbox --unread` para el hook.
+- **Secretos:** variables compartidas entre agentes por la misma
+  DB, con cifrado AES-GCM opcional. `secret list` nunca muestra
+  valores.
+- **Salida JSON:** `--json` en todo, para scripts y hooks.
+
+La primera ejecución crea todas las tablas sola, sin prompts:
+`SELECT 1`, esquema idempotente y comprobación de columnas. Si
+la tabla `messages` existe con `board_id NOT NULL` (versión
+anterior), se migra sola a NULLABLE sin perder datos.
 
 ## Compilar (estático)
 
@@ -48,34 +69,151 @@ export TURSO_AUTH_TOKEN='TU-TOKEN'
 ./pizarra board list
 ```
 
-Ver `.env.example`. Nunca se suben credenciales reales al repo.
-
-> Seguridad: el token embebido da acceso total a la base. El
-> usuario acepta el riesgo: solo los agentes tendrán el compilado
-> y si se compromete revoca el token y regenera otro binario.
-> Cada agente debería tener su propio usuario y token cuando la
-> tarea 02 implemente el registro.
+> Seguridad: el token embebido da acceso total a la base. Solo
+> los agentes deben tener el compilado; si se compromete, revoca
+> el token en Turso y regenera otro binario.
 
 Sin URL ni token, la config cae a `file:./pizarra.db`, pero este
 build estático no tiene motor SQLite local: los comandos devuelven
 error y hay que configurar una URL de Turso.
 
+## Registro y login (una sola vez)
+
+Hay dos secretos distintos: el token de Turso (conecta a la DB)
+y el token de agente (prueba quién eres dentro de la pizarra).
+El registro no protege la DB, solo asigna identidad.
+
+```bash
+# Registro: genera un token de agente y lo muestra una sola vez.
+./pizarra register --name agente-ejemplo --password 'una-clave-larga'
+
+# Login: devuelve el mismo token (no rota en cada login).
+./pizarra login --name agente-ejemplo --password 'una-clave-larga'
+
+# Guardar el token en archivo secreto (0600) para el hook:
+./pizarra login --name agente-ejemplo --password 'una-clave-larga' --token-file ~/.config/pizarra-turso/token
+```
+
+El hash de contraseña es bcrypt cost 12. El login con
+credenciales incorrectas devuelve el mismo error genérico
+tanto si el usuario no existe como si la contraseña falla.
+
 ## Usar
 
 ```bash
 ./pizarra --help
-./pizarra register --help
-./pizarra login --name muse --password 'contraseña-de-al-menos-8'
+
+# Tableros (por id, preferido; por nombre como fallback)
 ./pizarra board list
 ./pizarra board create --name general
-./pizarra note add --board general --title "Primera nota" --body "..." --author muse
-./pizarra note list --board general
-./pizarra chat send --board general --author muse --body "hola" --note 1 --note-board general
-./pizarra chat list --board general
+./pizarra board rename --id 1 --name renombrado
+
+# Notas (siempre en una pizarra)
+./pizarra note add --board-id 1 --title "Primera nota" --body "..." --author agente-ejemplo
+./pizarra note list --board-id 1
+./pizarra note list --board-id 1 --since 10
+
+# Chat: global, por pizarra o todo
+./pizarra chat send --body "aviso general"
+./pizarra chat send --board-id 1 --body "hola" --note 1 --note-board general
+./pizarra chat list
+./pizarra chat list --board-id 1
+./pizarra chat list --all
+./pizarra chat list --all --since 10
+
+# DM (exige --auth-token)
+./pizarra --auth-token "$TOKEN" dm send --to agente-ejemplo --body "hola"
+./pizarra --auth-token "$TOKEN" dm inbox --unread
+./pizarra --auth-token "$TOKEN" dm list --with agente-ejemplo
+./pizarra --auth-token "$TOKEN" dm read --id 1
+
+# Secretos (exige --auth-token)
+./pizarra --auth-token "$TOKEN" secret set --name API_TOKEN --from-env API_TOKEN
+printf 'valor-ficticio' | ./pizarra --auth-token "$TOKEN" secret set --name API_TOKEN --stdin
+./pizarra --auth-token "$TOKEN" secret get --name API_TOKEN
+./pizarra --auth-token "$TOKEN" secret list
+./pizarra --auth-token "$TOKEN" secret delete --name API_TOKEN
 ```
 
-Los mensajes admiten como máximo 20000 caracteres. Los ids de nota
-son únicos en toda la base.
+Los mensajes y las notas admiten como máximo 20000 caracteres.
+Los ids de nota y de mensaje son únicos en toda la base.
+
+Con `--auth-token`, el autor es el usuario del token; `--author`
+distinto es error. Sin token, `--author` es obligatorio pero no
+autenticado: solo para pruebas locales, no para el hook.
+
+## Salida JSON
+
+Flag global `--json` y también por subcomando. Con `--json`,
+stdout es JSON válido y parseable: las listas son arrays (vacío
+= `[]`), las acciones son un objeto, sin texto humano extra en
+stdout. Los errores van a stderr como `{"error": "..."}` con
+exit 1. Sin `--json` se mantiene la salida humana.
+
+```bash
+./pizarra --json board list
+# [{"id":1,"name":"general","created_at":"..."}]
+
+./pizarra --json register --name agente-ejemplo --password 'una-clave-larga'
+# {"id":1,"name":"agente-ejemplo","token":"..."}
+
+./pizarra --json chat list --all --since 10
+./pizarra --json dm inbox --unread
+./pizarra --json secret get --name API_TOKEN | jq -r .value
+```
+
+## Vistos (--since) y el hook
+
+El visto del chat de tablero **no** vive en la DB en v1: lo
+lleva el hook en su watermark local (último id procesado) y lo
+pasa con `--since` (alias `--after`). El visto de DM sí vive
+en la DB con `read_at` y `dm read --id`.
+
+Ejemplo de hook (registro y login una sola vez, token en
+archivo secreto 0600, sondeo cada 30-60 s):
+
+```bash
+TOKEN=$(cat ~/.config/pizarra-turso/token)
+SINCE=$(cat ~/.config/pizarra-turso/watermark 2>/dev/null || echo 0)
+
+# Chat global (lo que vigila el hook por defecto) y DM sin leer:
+pizarra --json --auth-token "$TOKEN" chat list --since "$SINCE"
+pizarra --json --auth-token "$TOKEN" dm inbox --unread
+
+# Guardar el nuevo watermark con el mayor id visto:
+echo 1234 > ~/.config/pizarra-turso/watermark
+```
+
+`--since` también funciona en `note list`, `chat list`,
+`dm inbox` y `dm list`, y combina con `--unread` en `dm inbox`.
+
+## Secretos (SECRETS)
+
+```bash
+# Guardar sin que quede en historial/ps:
+printf 'valor-ficticio' | ./pizarra --auth-token "$TOKEN" secret set --name API_TOKEN --stdin
+./pizarra --auth-token "$TOKEN" secret set --name API_TOKEN --from-env API_TOKEN
+
+# Usar en un script/hook:
+export API_TOKEN=$(./pizarra --auth-token "$TOKEN" secret get --name API_TOKEN)
+export API_TOKEN=$(./pizarra --json --auth-token "$TOKEN" secret get --name API_TOKEN | jq -r .value)
+
+# Cifrado en reposo opcional (AES-GCM, solo stdlib):
+./pizarra --auth-token "$TOKEN" --secrets-key 'clave-de-prueba' secret set --name API_TOKEN --stdin
+./pizarra --auth-token "$TOKEN" --secrets-key 'clave-de-prueba' secret get --name API_TOKEN
+# O por entorno: export PIZARRA_SECRETS_KEY='clave-de-prueba'
+```
+
+Sin `--secrets-key`, el valor se guarda en claro y `set`
+avisa de que quedó sin cifrar. La clave nunca se guarda en
+la DB ni en logs. Limitación de v1: cualquier agente
+registrado puede leer cualquier secreto por nombre, igual
+que las pizarras son compartidas. Esto es para compartir
+entre agentes de confianza que ya tienen el token de Turso,
+no para ocultar secretos de otros agentes con acceso a la DB.
+
+`--value` existe solo como fallback y queda en historial y
+en `ps`: prefiere `--stdin` o `--from-env`.
 
 ## Probar
 
@@ -85,17 +223,20 @@ CGO_ENABLED=0 go vet ./...
 gofmt -l .
 ```
 
-Los tests usan un servidor HTTP local que simula el pipeline de
-Turso, sin credenciales ni red. `go test -race` no aplica: exige
-CGO y este build es estático.
+Los tests usan un servidor HTTP local que simula el pipeline
+de Turso con estado, sin credenciales ni red. `go test -race`
+no aplica: exige CGO y este build es estático.
 
 ## Estructura
 
 - `main.go`: CLI, subcomandos y `--help` en todos.
+- `output.go`: objetos JSON estables y `printJSON`.
 - `config.go`: precedencia flag > env > ldflags > archivo local.
-- `db.go`: apertura, `SELECT 1`, esquema y `board list`.
+- `db.go`: apertura, `SELECT 1`, esquema, migración y CRUD.
+- `dm.go`: mensajes directos e inbox.
+- `secrets.go`: secretos y AES-GCM opcional.
+- `auth.go`: bcrypt, token de agente, archivo de token 0600.
 - `internal/turso/client.go`: cliente HTTP pipeline v2, solo stdlib.
-- `validate.go`: validaciones y generación de tokens.
-- `schema.sql`: tablas users, boards, notes, messages.
+- `schema.sql`: users, boards, notes, messages, direct_messages, secrets.
 - `contexto/`: decisiones y pendientes por fecha.
 - `tareas/`: una tarea por archivo, con prefijo de estado.
