@@ -84,7 +84,10 @@ export TOKEN='el-token-del-agente'
 | `share download --url [--provider] [--password] [--out]` | Descarga por URL |
 | `share list` / `share info --id` / `share delete --id --yes` | Gestiona los archivos compartidos |
 | `skill [--out skill-pizarra.md]` | Genera el skill de uso del CLI |
+| `prompt [--out prompt-agente.md]` | Genera el prompt completo para conectar un agente nuevo |
 | `version` / `--version` / `-v` | Muestra la versión compilada |
+
+La skill en formato Claude Code está en `skills/pizarra-turso/SKILL.md` (un solo archivo); `pizarra skill` genera ese mismo contenido y `pizarra prompt` el prompt completo para conectar un agente nuevo.
 
 Límites: título de nota ≤200 caracteres, cuerpo de nota y mensaje ≤20000. `--limit` y `--last` van de 1 a 50 (por defecto 50; `note search` 10). Con `--auth-token`, el autor es el usuario del token; un `--author` distinto es error.
 
@@ -167,6 +170,6 @@ CGO_ENABLED=0 go vet ./...
 gofmt -l .
 ```
 
-Los tests usan un servidor HTTP local que simula el pipeline de Turso, sin credenciales ni red. Estructura: `main.go` (CLI), `db.go` (esquema, migración, CRUD), `diff.go` (diff y fusión a 3 bandas), `notes_file.go` (checkout/checkin), `share.go` (zip, cifrado, providers), `telegram.go`, `skill.go`, `config.go`, `internal/turso/client.go` (pipeline v2), `schema.sql`, `contexto/` (decisiones), `tareas/` (una por archivo).
+Los tests usan un servidor HTTP local que simula el pipeline de Turso, sin credenciales ni red. Estructura: `main.go` (CLI), `db.go` (esquema, migración, CRUD), `diff.go` (diff y fusión a 3 bandas), `notes_file.go` (checkout/checkin), `share.go` (zip, cifrado, providers), `telegram.go`, `skill.go`, `prompt.go`, `config.go`, `internal/turso/client.go` (pipeline v2), `schema.sql`, `contexto/` (decisiones), `tareas/` (una por archivo).
 
 La release es automática: push a `main` corre tests y vet, calcula el tag (patch +1), compila 5 binarios estáticos y crea el Release con `SHA256SUMS` (`.github/workflows/release.yml`).

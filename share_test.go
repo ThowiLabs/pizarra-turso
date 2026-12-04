@@ -196,7 +196,7 @@ func TestShare_AyudaContieneTodosLosComandos(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help: %v", err)
 	}
-	for _, cmd := range []string{"register", "login", "user", "board", "note", "chat", "dm", "secret", "share", "skill", "help"} {
+	for _, cmd := range []string{"register", "login", "user", "board", "note", "chat", "dm", "secret", "share", "skill", "prompt", "help"} {
 		if !strings.Contains(out, cmd) {
 			t.Errorf("la ayuda no menciona %q", cmd)
 		}

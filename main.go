@@ -10,7 +10,7 @@
 //        [--auth-token <token>] [--token-file <ruta>]
 //        [--secrets-key <clave>] <comando> [flags]
 // Comandos: register, login, board, note, chat, dm, secret, share,
-// skill, version. Cada subcomando admite -h/--help y los flags comunes.
+// skill, prompt, version. Cada subcomando admite -h/--help y los flags comunes.
 // Con --json, stdout es JSON válido y los errores van a stderr
 // como {"error": "..."} con exit 1.
 //
@@ -103,6 +103,8 @@ func run(ctx context.Context, args []string) error {
 		return cmdShare(ctx, g, rest[1:])
 	case "skill":
 		return cmdSkill(g, rest[1:])
+	case "prompt":
+		return cmdPrompt(g, rest[1:])
 	case "version":
 		fmt.Fprintln(os.Stdout, version)
 		return nil
@@ -127,6 +129,7 @@ func printUsage(w *os.File) {
 	fmt.Fprintln(w, "  secret    Secretos compartidos entre agentes (set, get, list, delete; exige --auth-token)")
 	fmt.Fprintln(w, "  share     Compartir archivos: comprime, cifra y sube con fallback entre providers (upload, download, list, info, delete)")
 	fmt.Fprintln(w, "  skill     Generar el skill de uso del CLI (skill-pizarra.md, con placeholders, sin secretos)")
+	fmt.Fprintln(w, "  prompt    Generar el prompt completo para conectar un agente nuevo (prompt-agente.md, con placeholders, sin secretos)")
 	fmt.Fprintln(w, "  version   Mostrar la versión compilada (también --version o -v)")
 	fmt.Fprintln(w, "  help      Mostrar esta ayuda (igual que --help, -h o sin argumentos)")
 	fmt.Fprintln(w, "")
