@@ -478,7 +478,7 @@ func cmdUser(ctx context.Context, g allOpts, args []string) error {
 func cmdBoard(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(os.Stdout, "Uso: pizarra board <list|create|rename|delete> [flags]")
-		fmt.Fprintln(os.Stdout, "  board list")
+		fmt.Fprintln(os.Stdout, "  board list  (solo id, nombre y fecha: nunca trae cuerpos de notas ni mensajes)")
 		fmt.Fprintln(os.Stdout, "  board create --name <nombre>")
 		fmt.Fprintln(os.Stdout, "  board rename --id <id> --name <nuevo>  (o --board <nombre actual>)")
 		fmt.Fprintln(os.Stdout, "  board delete --id <id> --yes  (borra en cascada sus notas y mensajes)")
@@ -541,6 +541,7 @@ func cmdBoard(ctx context.Context, g allOpts, args []string) error {
 			return err
 		} else if help {
 			fmt.Fprintln(os.Stdout, "Uso: pizarra board list")
+			fmt.Fprintln(os.Stdout, "Solo trae id, nombre y fecha de cada tablero: nunca trae cuerpos de notas ni mensajes (usa note list --board-id para las notas).")
 			return nil
 		}
 		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
@@ -648,7 +649,7 @@ func cmdBoard(ctx context.Context, g allOpts, args []string) error {
 
 func cmdNote(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra note <add|list|get|edit|search|history|restore|delete> [flags]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra note <add|list|get|edit|search|history|restore|checkout|checkin|diff|status|delete> [flags]")
 		fmt.Fprintln(os.Stdout, "  note add --board-id <id> --title <título> --body <cuerpo> [--author <autor>]")
 		fmt.Fprintln(os.Stdout, "  note list --board-id <id> [--since <id>] [--fields id,title|all] [--limit <n>]")
 		fmt.Fprintln(os.Stdout, "  note get --id <id>")
@@ -1291,7 +1292,8 @@ func cmdChat(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(os.Stdout, "Uso: pizarra chat <send|list|delete> [flags]")
 		fmt.Fprintln(os.Stdout, "  chat send --body <mensaje> [--board-id <id>] [--author <autor>] [--note <id>] [--note-board <tablero>] [--reply-to <id>]")
-		fmt.Fprintln(os.Stdout, "  chat list [--board-id <id>] [--all] [--since <id>]")
+		fmt.Fprintln(os.Stdout, "  chat list [--board-id <id>] [--all] [--since <id>] [--last <n>] [--limit <n>]")
+		fmt.Fprintln(os.Stdout, "    --last trae solo los últimos n mensajes, en orden cronológico; --since/--after traen solo id > n (watermark)")
 		fmt.Fprintln(os.Stdout, "  chat delete --id <id> --yes  (las respuestas se quedan, con reply_to anulado)")
 		fmt.Fprintln(os.Stdout, "Sin --board-id, send y list son globales.")
 		return nil
@@ -1396,17 +1398,29 @@ func cmdChat(ctx context.Context, g allOpts, args []string) error {
 		all := fs.Bool("all", false, "todos los mensajes, globales y de pizarra")
 		since := fs.Int64("since", 0, "solo id > since (watermark del hook)")
 		after := fs.Int64("after", 0, "alias de --since")
+		last := fs.Int64("last", 0, "solo los últimos n mensajes (1-50), devueltos en orden cronológico")
+		limit := fs.Int64("limit", 0, "máximo de mensajes (1-50, por defecto 50)")
 		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
 		} else if help {
-			fmt.Fprintln(os.Stdout, "Uso: pizarra chat list [--board-id <id>] [--all] [--since <id>]")
+			fmt.Fprintln(os.Stdout, "Uso: pizarra chat list [--board-id <id>] [--all] [--since <id>] [--last <n>] [--limit <n>]")
+			fmt.Fprintln(os.Stdout, "--last trae solo los últimos n mensajes, en orden cronológico. Sin --last, trae hasta --limit (por defecto 50).")
 			return nil
 		}
 		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
 		if *all && (*boardID > 0 || *board != "") {
 			return errors.New("usa --all o --board-id, no ambos")
+		}
+		if *last < 0 || *last > 50 {
+			return errors.New("--last debe estar entre 1 y 50")
+		}
+		if *limit < 0 || *limit > 50 {
+			return errors.New("--limit debe estar entre 1 y 50")
+		}
+		if *last > 0 && *limit > 0 {
+			return errors.New("usa --last o --limit, no ambos")
 		}
 		s, err := parseSince(*since, *after)
 		if err != nil {
@@ -1424,7 +1438,7 @@ func cmdChat(ctx context.Context, g allOpts, args []string) error {
 			}
 			bid = b.ID
 		}
-		msgs, err := db.ListMessages(ctx, bid, s, *all)
+		msgs, err := db.ListMessages(ctx, bid, s, *all, *limit, *last)
 		if err != nil {
 			return err
 		}
@@ -1468,8 +1482,8 @@ func cmdDM(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(os.Stdout, "Uso: pizarra dm <send|inbox|list|read|delete> [flags]")
 		fmt.Fprintln(os.Stdout, "  dm send --to <id|nombre> --body <mensaje> [--note <id>] [--reply-to <id>]")
-		fmt.Fprintln(os.Stdout, "  dm inbox [--unread] [--since <id>]")
-		fmt.Fprintln(os.Stdout, "  dm list --with <id|nombre> [--since <id>]")
+		fmt.Fprintln(os.Stdout, "  dm inbox [--unread] [--since <id>] [--limit <n>]")
+		fmt.Fprintln(os.Stdout, "  dm list --with <id|nombre> [--since <id>] [--limit <n>]")
 		fmt.Fprintln(os.Stdout, "  dm read --id <id>")
 		fmt.Fprintln(os.Stdout, "  dm delete --id <id> --yes  (solo un participante)")
 		fmt.Fprintln(os.Stdout, "DM exige --auth-token.")
@@ -1565,15 +1579,19 @@ func cmdDM(ctx context.Context, g allOpts, args []string) error {
 		unread := fs.Bool("unread", false, "solo no leídos")
 		since := fs.Int64("since", 0, "solo id > since (watermark del hook)")
 		after := fs.Int64("after", 0, "alias de --since")
+		limit := fs.Int64("limit", 0, "máximo de mensajes (1-50, por defecto 50)")
 		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
 		} else if help {
-			fmt.Fprintln(os.Stdout, "Uso: pizarra dm inbox [--unread] [--since <id>]")
+			fmt.Fprintln(os.Stdout, "Uso: pizarra dm inbox [--unread] [--since <id>] [--limit <n>]")
 			return nil
 		}
 		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if *limit < 0 || *limit > 50 {
+			return errors.New("--limit debe estar entre 1 y 50")
+		}
 		s, err := parseSince(*since, *after)
 		if err != nil {
 			return err
@@ -1586,7 +1604,7 @@ func cmdDM(ctx context.Context, g allOpts, args []string) error {
 		if err != nil {
 			return err
 		}
-		dms, err := db.ListInbox(ctx, me.ID, s, *unread)
+		dms, err := db.ListInbox(ctx, me.ID, s, *unread, *limit)
 		if err != nil {
 			return err
 		}
@@ -1615,15 +1633,19 @@ func cmdDM(ctx context.Context, g allOpts, args []string) error {
 		with := fs.String("with", "", "otro agente: id o nombre")
 		since := fs.Int64("since", 0, "solo id > since (watermark del hook)")
 		after := fs.Int64("after", 0, "alias de --since")
+		limit := fs.Int64("limit", 0, "máximo de mensajes (1-50, por defecto 50)")
 		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
 		} else if help {
-			fmt.Fprintln(os.Stdout, "Uso: pizarra dm list --with <id|nombre> [--since <id>]")
+			fmt.Fprintln(os.Stdout, "Uso: pizarra dm list --with <id|nombre> [--since <id>] [--limit <n>]")
 			return nil
 		}
 		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if *limit < 0 || *limit > 50 {
+			return errors.New("--limit debe estar entre 1 y 50")
+		}
 		s, err := parseSince(*since, *after)
 		if err != nil {
 			return err
@@ -1643,7 +1665,7 @@ func cmdDM(ctx context.Context, g allOpts, args []string) error {
 		if !found {
 			return fmt.Errorf("agente %q no existe", *with)
 		}
-		dms, err := db.ListConversation(ctx, me, other, s)
+		dms, err := db.ListConversation(ctx, me, other, s, *limit)
 		if err != nil {
 			return err
 		}

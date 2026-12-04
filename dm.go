@@ -125,15 +125,22 @@ func (db *DB) SendDM(ctx context.Context, sender, recipient User, body string, n
 }
 
 // ListInbox lista los DM recibidos por un usuario, con id > since,
-// ordenados por id, límite 50. Con unreadOnly, solo los que tienen
-// read_at NULL. El conteo de no leídos se obtiene con CountUnreadDMs.
-func (db *DB) ListInbox(ctx context.Context, recipientID, since int64, unreadOnly bool) ([]DirectMessage, error) {
+// ordenados por id. limit <= 0 = 50, máx 50. Con unreadOnly,
+// solo los que tienen read_at NULL. El conteo de no leídos se
+// obtiene con CountUnreadDMs.
+func (db *DB) ListInbox(ctx context.Context, recipientID, since int64, unreadOnly bool, limit int64) ([]DirectMessage, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 50 {
+		limit = 50
+	}
 	var res turso.Result
 	var err error
 	if unreadOnly {
-		res, err = db.client.Query(ctx, "SELECT id, sender_id, recipient_id, body, note_id, reply_to, created_at, read_at FROM direct_messages WHERE recipient_id = ? AND id > ? AND read_at IS NULL ORDER BY id LIMIT 50", recipientID, since)
+		res, err = db.client.Query(ctx, "SELECT id, sender_id, recipient_id, body, note_id, reply_to, created_at, read_at FROM direct_messages WHERE recipient_id = ? AND id > ? AND read_at IS NULL ORDER BY id LIMIT ?", recipientID, since, limit)
 	} else {
-		res, err = db.client.Query(ctx, "SELECT id, sender_id, recipient_id, body, note_id, reply_to, created_at, read_at FROM direct_messages WHERE recipient_id = ? AND id > ? ORDER BY id LIMIT 50", recipientID, since)
+		res, err = db.client.Query(ctx, "SELECT id, sender_id, recipient_id, body, note_id, reply_to, created_at, read_at FROM direct_messages WHERE recipient_id = ? AND id > ? ORDER BY id LIMIT ?", recipientID, since, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -142,9 +149,15 @@ func (db *DB) ListInbox(ctx context.Context, recipientID, since int64, unreadOnl
 }
 
 // ListConversation lista la conversación entre dos usuarios, con
-// id > since, ordenada por id, límite 50.
-func (db *DB) ListConversation(ctx context.Context, me, other User, since int64) ([]DirectMessage, error) {
-	res, err := db.client.Query(ctx, "SELECT id, sender_id, recipient_id, body, note_id, reply_to, created_at, read_at FROM direct_messages WHERE ((sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)) AND id > ? ORDER BY id LIMIT 50", me.ID, other.ID, other.ID, me.ID, since)
+// id > since, ordenada por id. limit <= 0 = 50, máx 50.
+func (db *DB) ListConversation(ctx context.Context, me, other User, since int64, limit int64) ([]DirectMessage, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	res, err := db.client.Query(ctx, "SELECT id, sender_id, recipient_id, body, note_id, reply_to, created_at, read_at FROM direct_messages WHERE ((sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)) AND id > ? ORDER BY id LIMIT ?", me.ID, other.ID, other.ID, me.ID, since, limit)
 	if err != nil {
 		return nil, err
 	}

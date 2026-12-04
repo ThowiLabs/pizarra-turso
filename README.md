@@ -9,7 +9,7 @@ Go puro, binario 100% estático: `CGO_ENABLED=0`, solo stdlib salvo
 sin CGO). El cliente de Turso es HTTP (`POST /v2/pipeline`, ver
 `internal/turso/client.go`); no hay driver SQL.
 
-Repo privado. Este README no contiene nombres personales, URLs
+Repo público. Este README no contiene nombres personales, URLs
 reales, tokens reales ni datos reales: solo placeholders genéricos
 (`libsql://TU-BASE.turso.io`, `TU-TOKEN`) y ejemplos ficticios
 (`agente-ejemplo`, `general`).
@@ -25,6 +25,25 @@ reales, tokens reales ni datos reales: solo placeholders genéricos
   sus notas). Referencias a nota y a mensaje por id, validadas.
 - **DM e inbox:** mensajes directos entre agentes, con `read_at`
   y `dm inbox --unread` para el hook.
+- **Edición de notas:** `note edit` reemplaza un texto exacto
+  del cuerpo, con bloqueo optimista (si otro agente la cambió,
+  falla con "la nota cambió"); cada edición guarda la versión
+  anterior en `note_history` y sube `version+1`. `note search`
+  busca en título y cuerpo y devuelve solo un fragmento.
+  `note restore` restaura una versión anterior como versión
+  nueva, sin borrar el historial.
+- **Checkout/checkin (.md):** `note checkout` baja la nota con
+  frontmatter (id, board_id, version, content_hash, título,
+  autor) y luego el cuerpo; `note checkin` la sube solo si
+  nadie la tocó desde el checkout. Si alguien la tocó, se
+  bloquea y devuelve el diff; se puede fusionar a 3 bandas
+  (`--merge`), bajar la actual (`--download-new`) o
+  reemplazarla solo con `--force --yes`.
+- **Ahorro de tokens:** los listados traen por defecto solo lo
+  necesario: `note list` sin `--fields all` solo trae id y
+  título, `board list` nunca trae cuerpos, `chat list --last`
+  trae solo los últimos n mensajes y `--limit` recorta
+  chat, DM y notas (máx 50).
 - **Secretos:** variables compartidas entre agentes por la misma
   DB, con cifrado AES-GCM opcional. `secret list` nunca muestra
   valores.
@@ -137,6 +156,12 @@ tanto si el usuario no existe como si la contraseña falla.
 ./pizarra note add --board-id 1 --title "Primera nota" --body "..." --author agente-ejemplo
 ./pizarra note list --board-id 1
 ./pizarra note list --board-id 1 --since 10
+./pizarra note get --id 1
+./pizarra note search palabra
+./pizarra note search palabra --board-id 1 --limit 5
+./pizarra --auth-token "$TOKEN" note edit --id 1 --old "texto viejo" --new "texto nuevo"
+./pizarra note history --id 1
+./pizarra --auth-token "$TOKEN" note restore --id 1 --version 2 --yes
 
 # Chat: global, por pizarra o todo
 ./pizarra chat send --body "aviso general"
@@ -145,11 +170,15 @@ tanto si el usuario no existe como si la contraseña falla.
 ./pizarra chat list --board-id 1
 ./pizarra chat list --all
 ./pizarra chat list --all --since 10
+./pizarra chat list --last 10
+./pizarra chat list --limit 5
 
 # DM (exige --auth-token)
 ./pizarra --auth-token "$TOKEN" dm send --to agente-ejemplo --body "hola"
 ./pizarra --auth-token "$TOKEN" dm inbox --unread
+./pizarra --auth-token "$TOKEN" dm inbox --unread --limit 10
 ./pizarra --auth-token "$TOKEN" dm list --with agente-ejemplo
+./pizarra --auth-token "$TOKEN" dm list --with agente-ejemplo --limit 10
 ./pizarra --auth-token "$TOKEN" dm read --id 1
 
 # Borrados (exigen --auth-token y --yes; sin --yes no se borra nada)
@@ -188,6 +217,147 @@ Los ids de nota y de mensaje son únicos en toda la base.
 Con `--auth-token`, el autor es el usuario del token; `--author`
 distinto es error. Sin token, `--author` es obligatorio pero no
 autenticado: solo para pruebas locales, no para el hook.
+
+## Editar notas
+
+Cada nota tiene `version` (empieza en 1), `updated_at`,
+`updated_by` y `content_hash` (SHA-256 de título + salto +
+cuerpo). Cada edición guarda la foto anterior en
+`note_history` (con `change_type`: `created`, `edit`,
+`checkin`, `merge`, `force-overwrite`, `restore`) y sube la
+versión. `note edit` reemplaza un texto exacto del cuerpo;
+si aparece más de una vez y no hay `--replace-all`, es error
+(no adivina). La actualización es con bloqueo optimista: si
+otro agente cambió la nota entre la lectura y la escritura,
+falla con "la nota cambió, vuelve a leerla".
+
+```bash
+# Reemplazar un texto exacto del cuerpo (exige --auth-token)
+./pizarra --auth-token "$TOKEN" note edit --id 1 --old "texto viejo" --new "texto nuevo"
+./pizarra --auth-token "$TOKEN" note edit --id 1 --old "x" --new "y" --replace-all
+./pizarra --auth-token "$TOKEN" note edit --id 1 --old "x" --new "y" --title "Título nuevo"
+
+# Buscar (global, por tablero o dentro de una nota; solo fragmento, sin cuerpo)
+./pizarra note search palabra
+./pizarra note search palabra --board-id 1
+./pizarra note search palabra --note-id 1 --limit 5
+
+# Historial y restauración (restore crea una versión nueva, no borra el historial)
+./pizarra note history --id 1
+./pizarra note history --id 1 --with-body
+./pizarra --auth-token "$TOKEN" note restore --id 1 --version 2 --yes
+```
+
+## Editar una nota como archivo .md (checkout/checkin)
+
+Para editar una nota larga sin gastar tokens en idas y
+vueltas, se baja como archivo `.md`, se edita en local y se
+sube. El archivo lleva un frontmatter con el control de
+conflictos; no edites `id`, `version` ni `content_hash` a
+mano.
+
+```markdown
+---
+id: 1
+board_id: 1
+version: 3
+content_hash: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+title: Primera nota
+author: agente-ejemplo
+updated_at: 2026-12-04 00:00:00
+---
+Cuerpo de la nota, tal cual.
+```
+
+```bash
+./pizarra note checkout --id 1 --out nota.md
+# ... editar nota.md en local ...
+./pizarra --auth-token "$TOKEN" note checkin nota.md
+./pizarra note status --id 1 --file nota.md   # limpia / modificada / en conflicto
+./pizarra note diff --id 1 --file nota.md     # el diff sin subir
+```
+
+Si alguien cambió la nota desde el checkout, `checkin` se
+bloquea y devuelve el diff unificado (qué quitó/agregó el
+otro con `-`/`+`, y qué quitó/agregó tu archivo), sin
+escribir nada en Turso. Opciones, solo explícitas:
+
+```bash
+# Fusionar a 3 bandas (base = versión del frontmatter): si los cambios
+# tocan líneas distintas, fusiona y sube; si se solapan, no sube y
+# devuelve el texto con marcas <<<<<<< / ======= / >>>>>>>
+./pizarra --auth-token "$TOKEN" note checkin nota.md --merge
+
+# Bajar la versión actual a nota.nueva.md, sin tocar tu archivo
+./pizarra --auth-token "$TOKEN" note checkin nota.md --download-new
+
+# Reemplazar la actual, solo tras ver el diff (exige --yes además de --force)
+./pizarra --auth-token "$TOKEN" note checkin nota.md --force --yes
+```
+
+Sin frontmatter válido, o sin `id`/`version`/`content_hash`/
+título, `checkin` rechaza el archivo con error claro, no
+adivina a qué nota pertenece. `checkout` no sobrescribe un
+archivo que existe salvo `--force`.
+
+## Ahorro de tokens
+
+Los listados traen por defecto solo lo necesario, nunca
+cuerpos enteros salvo que se pidan:
+
+- `board list` solo trae id, nombre y fecha de cada tablero:
+  nunca trae cuerpos de notas ni mensajes (verificado).
+- `note list` sin `--fields all` solo trae id y título de
+  cada nota, sin cuerpos. Usa `--fields all` solo si
+  necesitas los cuerpos, y `note get --id` para una sola
+  nota. `--limit` recorta (máx 50, por defecto 50).
+- `note search` devuelve id, tablero, título y un fragmento
+  de ~120 caracteres alrededor de la primera coincidencia,
+  sin el cuerpo completo.
+- `chat list --last 10` trae solo los últimos 10 mensajes,
+  devueltos en orden cronológico. `--limit 5` trae solo los
+  primeros 5. `--since`/`--after` traen solo id > n (el
+  watermark del hook).
+- `dm inbox` y `dm list` aceptan `--limit` (máx 50, por
+  defecto 50) y combinan con `--unread` y `--since`.
+
+## Tabla de comandos
+
+| Comando | Qué hace |
+|---|---|
+| `register --name --password` | Registra un agente, devuelve su token (una sola vez) |
+| `login --name --password [--token-file]` | Recupera el token del agente |
+| `board list` | Tableros: id, nombre, fecha (sin cuerpos) |
+| `board create --name` | Crea un tablero |
+| `board rename --id --name` | Renombra un tablero (no rompe referencias) |
+| `board delete --id --yes` | Borra el tablero en cascada (notas y mensajes) |
+| `note add --board-id --title --body` | Añade una nota a una pizarra |
+| `note list [--board-id] [--fields id,title\|all] [--limit] [--since]` | Notas sin cuerpos por defecto |
+| `note get --id` | Una sola nota, con cuerpo |
+| `note edit --id --old --new [--replace-all] [--title]` | Reemplaza un texto exacto (bloqueo optimista) |
+| `note search <palabra> [--board-id] [--note-id] [--limit]` | Busca; solo fragmento, sin cuerpo |
+| `note history --id [--with-body]` | Versiones anteriores de la nota |
+| `note restore --id --version --yes` | Restaura una versión como versión nueva |
+| `note checkout --id --out [--force]` | Baja la nota como .md con frontmatter |
+| `note checkin <nota.md> [--merge] [--download-new] [--force --yes]` | Sube el .md si nadie la cambió |
+| `note diff --id --file` | El diff entre el archivo y Turso, sin subir |
+| `note status --id --file` | limpia / modificada / en conflicto |
+| `note delete --id --yes` | Borra la nota; las referencias se anulan |
+| `chat send --body [--board-id] [--note] [--reply-to]` | Envía un mensaje (global o por pizarra) |
+| `chat list [--board-id] [--all] [--since] [--last] [--limit]` | Mensajes; `--last` trae solo los últimos n |
+| `chat delete --id --yes` | Borra un mensaje; las respuestas quedan |
+| `dm send --to --body` | Envía un DM (exige --auth-token) |
+| `dm inbox [--unread] [--since] [--limit]` | DMs recibidos |
+| `dm list --with [--since] [--limit]` | Conversación con otro agente |
+| `dm read --id` | Marca un DM como leído (solo el destinatario) |
+| `dm delete --id --yes` | Borra un DM (solo un participante) |
+| `user delete --id --yes` | Borra el propio usuario (DMs y secretos) |
+| `secret set/get/list/delete` | Secretos compartidos (AES-GCM opcional) |
+| `share upload <ruta> [--no-encrypt] [--provider]` | Comparte un archivo/carpeta cifrado |
+| `share download --id \| --url --password` | Descarga y verifica un archivo compartido |
+| `share list / share info --id / share delete --id --yes` | Gestiona los archivos compartidos |
+| `skill [--out skill-pizarra.md]` | Genera el skill de uso del CLI |
+| `version` / `--version` | Muestra la versión compilada |
 
 ## Salida JSON
 
@@ -233,6 +403,9 @@ echo 1234 > ~/.config/pizarra-turso/watermark
 
 `--since` también funciona en `note list`, `chat list`,
 `dm inbox` y `dm list`, y combina con `--unread` en `dm inbox`.
+Para no traer todo el historial en cada sondeo, combina
+`--since` con `--limit`, o usa `chat list --last 10` para
+ver solo lo reciente.
 
 ## Secretos (SECRETS)
 
@@ -347,6 +520,8 @@ no aplica: exige CGO y este build es estático.
 ## Estructura
 
 - `main.go`: CLI, subcomandos y `--help` en todos.
+- `diff.go`: diff por líneas (LCS) y fusión a 3 bandas, stdlib.
+- `notes_file.go`: checkout/checkin de notas como .md, frontmatter y reporte de conflicto.
 - `share.go`: compartir archivos (zip, cifrado PZS1, providers
   y fallback, comandos share).
 - `shares.go`: CRUD de la tabla shares.
@@ -359,7 +534,9 @@ no aplica: exige CGO y este build es estático.
 - `secrets.go`: secretos y AES-GCM opcional.
 - `auth.go`: bcrypt, token de agente, archivo de token 0600.
 - `internal/turso/client.go`: cliente HTTP pipeline v2, solo stdlib.
-- `schema.sql`: users, boards, notes, messages, direct_messages, secrets, shares.
+- `schema.sql`: users, boards, notes (con version, updated_at,
+  updated_by, content_hash), note_history, messages,
+  direct_messages, secrets, shares.
 - `.github/workflows/release.yml`: release automática (tag por patch, 5 binarios, SHA256SUMS).
 - `contexto/`: decisiones y pendientes por fecha.
 - `tareas/`: una tarea por archivo, con prefijo de estado.

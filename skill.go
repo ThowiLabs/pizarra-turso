@@ -63,13 +63,89 @@ son únicos en toda la base.
 ./pizarra board rename --id 1 --name renombrado
 ./pizarra note add --board-id 1 --title "Primera nota" --body "..." --author agente-ejemplo
 ./pizarra note list --board-id 1
+./pizarra note get --id 1
 ./pizarra chat send --body "aviso general"
 ./pizarra chat send --board-id 1 --body "hola" --note 1
 ./pizarra chat list
 ./pizarra chat list --board-id 1
 ./pizarra chat list --all
 ./pizarra chat list --all --since 10
+./pizarra chat list --last 10
+./pizarra chat list --limit 5
 ` + "```" + `
+
+## Ahorro de tokens
+
+Los listados traen por defecto solo lo necesario, nunca
+cuerpos enteros salvo que se pidan. Ahorra tokens usando
+--since/--after (id > n, el watermark del hook), --last y
+--limit, y leyendo solo la nota que toca.
+
+- board list solo trae id, nombre y fecha de cada tablero:
+  nunca trae cuerpos de notas ni mensajes.
+- note list sin --fields all solo trae id y título de cada
+  nota, sin cuerpos. Usa --fields all solo si necesitas los
+  cuerpos, y note get --id para una sola nota.
+- note search devuelve id, tablero, título y un fragmento de
+  ~120 caracteres, sin el cuerpo completo.
+- chat list --last 10 trae solo los últimos 10 mensajes, en
+  orden cronológico. --limit 5 trae solo los primeros 5.
+- dm inbox y dm list aceptan --limit (máx 50).
+
+` + "```bash" + `
+./pizarra note list --board-id 1 --fields id,title
+./pizarra note list --board-id 1 --fields all --limit 5
+./pizarra note search palabra
+./pizarra note search palabra --board-id 1 --limit 5
+./pizarra --auth-token "$TOKEN" dm inbox --unread --limit 10
+./pizarra --auth-token "$TOKEN" dm list --with agente-ejemplo --limit 10
+` + "```" + `
+
+## Editar notas
+
+note edit reemplaza un texto exacto del cuerpo (exige
+--auth-token); si aparece varias veces, usa --replace-all.
+note history lista las versiones anteriores y note restore
+restaura una como versión nueva (nunca borra el historial).
+Cada edición sube version+1 con bloqueo optimista: si otro
+agente la cambió, el edit falla con "la nota cambió".
+
+` + "```bash" + `
+./pizarra --auth-token "$TOKEN" note edit --id 1 --old "texto viejo" --new "texto nuevo"
+./pizarra --auth-token "$TOKEN" note edit --id 1 --old "x" --new "y" --replace-all
+./pizarra note history --id 1
+./pizarra note history --id 1 --with-body
+./pizarra --auth-token "$TOKEN" note restore --id 1 --version 2 --yes
+` + "```" + `
+
+## Editar una nota como archivo .md
+
+checkout baja la nota con un frontmatter (id, board_id,
+version, content_hash, título, autor, fecha) y luego el
+cuerpo. Edita el archivo y checkin lo sube solo si nadie
+la tocó desde el checkout. Si alguien la tocó, checkin se
+bloquea y muestra el diff (qué cambió el otro y qué cambió
+tu archivo), sin escribir nada. Opciones de conflicto, solo
+explícitas: --merge fusiona a 3 bandas si los cambios no se
+solapan, --download-new baja la actual a <nota>.nueva.md,
+--force --yes reemplaza la actual tras ver el diff.
+note diff muestra el diff sin subir; note status dice
+limpia / modificada / en conflicto.
+
+` + "```bash" + `
+./pizarra note checkout --id 1 --out nota.md
+./pizarra --auth-token "$TOKEN" note checkin nota.md
+./pizarra --auth-token "$TOKEN" note checkin nota.md --merge
+./pizarra --auth-token "$TOKEN" note checkin nota.md --download-new
+./pizarra --auth-token "$TOKEN" note checkin nota.md --force --yes
+./pizarra note diff --id 1 --file nota.md
+./pizarra note status --id 1 --file nota.md
+` + "```" + `
+
+El frontmatter debe ser válido y completo (id, version,
+content_hash, título): sin él, checkin rechaza el archivo
+sin adivinar a qué nota pertenece. No edites id, version ni
+content_hash a mano: son el control de conflictos.
 
 ## DM y secretos
 
@@ -79,7 +155,9 @@ muestra valores. Prefiere --stdin o --from-env para el valor.
 ` + "```bash" + `
 ./pizarra --auth-token "$TOKEN" dm send --to agente-ejemplo --body "hola"
 ./pizarra --auth-token "$TOKEN" dm inbox --unread
+./pizarra --auth-token "$TOKEN" dm inbox --unread --limit 10
 ./pizarra --auth-token "$TOKEN" dm list --with agente-ejemplo
+./pizarra --auth-token "$TOKEN" dm list --with agente-ejemplo --limit 10
 ./pizarra --auth-token "$TOKEN" dm read --id 1
 ./pizarra --auth-token "$TOKEN" secret set --name API_TOKEN --from-env API_TOKEN
 ./pizarra --auth-token "$TOKEN" secret get --name API_TOKEN
@@ -134,7 +212,8 @@ Con --json, stdout es JSON válido: las listas son arrays (vacío
 = []), las acciones son un objeto, sin texto humano en stdout.
 Los errores van a stderr como {"error": "..."} con exit 1.
 --since / --after (id > since) es el watermark del hook para
-chat list, note list, dm inbox y dm list.
+chat list, note list, dm inbox y dm list. --last y --limit
+recortan el listado (máx 50) para no traer de más.
 
 ` + "```bash" + `
 ./pizarra --json board list

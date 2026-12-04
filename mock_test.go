@@ -805,16 +805,16 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 	}
 	if strings.Contains(sql, "FROM messages WHERE id > ?") {
 		since, _ := argInt(vals, isNull, 0)
-		return m.buildResponse([]string{"id", "board_id", "author", "body", "note_id", "note_board", "reply_to", "created_at"}, m.messageRows(func(msg *mockMessage) bool { return msg.id > since }), 0, 0, "")
+		return m.buildResponse([]string{"id", "board_id", "author", "body", "note_id", "note_board", "reply_to", "created_at"}, applyLimitRows(sql, vals, isNull, m.messageRows(func(msg *mockMessage) bool { return msg.id > since })), 0, 0, "")
 	}
 	if strings.Contains(sql, "FROM messages WHERE board_id = ? AND id > ?") {
 		boardID, _ := argInt(vals, isNull, 0)
 		since, _ := argInt(vals, isNull, 1)
-		return m.buildResponse([]string{"id", "board_id", "author", "body", "note_id", "note_board", "reply_to", "created_at"}, m.messageRows(func(msg *mockMessage) bool { return msg.boardID == boardID && msg.id > since }), 0, 0, "")
+		return m.buildResponse([]string{"id", "board_id", "author", "body", "note_id", "note_board", "reply_to", "created_at"}, applyLimitRows(sql, vals, isNull, m.messageRows(func(msg *mockMessage) bool { return msg.boardID == boardID && msg.id > since })), 0, 0, "")
 	}
 	if strings.Contains(sql, "FROM messages WHERE board_id IS NULL AND id > ?") {
 		since, _ := argInt(vals, isNull, 0)
-		return m.buildResponse([]string{"id", "board_id", "author", "body", "note_id", "note_board", "reply_to", "created_at"}, m.messageRows(func(msg *mockMessage) bool { return msg.boardID == 0 && msg.id > since }), 0, 0, "")
+		return m.buildResponse([]string{"id", "board_id", "author", "body", "note_id", "note_board", "reply_to", "created_at"}, applyLimitRows(sql, vals, isNull, m.messageRows(func(msg *mockMessage) bool { return msg.boardID == 0 && msg.id > since })), 0, 0, "")
 	}
 
 	// --- direct_messages ---
@@ -876,7 +876,7 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 		for _, id := range ids {
 			rows = append(rows, m.dmRow(m.dms[id]))
 		}
-		return m.buildResponse([]string{"id", "sender_id", "recipient_id", "body", "note_id", "reply_to", "created_at", "read_at"}, rows, 0, 0, "")
+		return m.buildResponse([]string{"id", "sender_id", "recipient_id", "body", "note_id", "reply_to", "created_at", "read_at"}, applyLimitRows(sql, vals, isNull, rows), 0, 0, "")
 	}
 	if strings.Contains(sql, "FROM direct_messages WHERE ((sender_id") {
 		me, _ := argInt(vals, isNull, 0)
@@ -893,7 +893,7 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 		for _, id := range ids {
 			rows = append(rows, m.dmRow(m.dms[id]))
 		}
-		return m.buildResponse([]string{"id", "sender_id", "recipient_id", "body", "note_id", "reply_to", "created_at", "read_at"}, rows, 0, 0, "")
+		return m.buildResponse([]string{"id", "sender_id", "recipient_id", "body", "note_id", "reply_to", "created_at", "read_at"}, applyLimitRows(sql, vals, isNull, rows), 0, 0, "")
 	}
 
 	// --- secrets ---
@@ -1016,6 +1016,29 @@ func (m *mockDB) messageRows(filter func(*mockMessage) bool) [][]mockCell {
 	rows := [][]mockCell{}
 	for _, id := range ids {
 		rows = append(rows, m.messageRow(m.messages[id]))
+	}
+	return rows
+}
+
+// applyLimitRows emula LIMIT ? en el mock: recorta a n filas. Con
+// ORDER BY id DESC invierte primero (el cliente real devuelve
+// los últimos n en orden descendente; db.go los reordena a
+// cronológico). Sin LIMIT ?, devuelve las filas tal cual.
+func applyLimitRows(sql string, vals []string, isNull []bool, rows [][]mockCell) [][]mockCell {
+	if !strings.Contains(sql, "LIMIT ?") {
+		return rows
+	}
+	n, ok := argInt(vals, isNull, len(vals)-1)
+	if !ok || n <= 0 {
+		return rows
+	}
+	if strings.Contains(sql, "ORDER BY id DESC") {
+		for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
+			rows[i], rows[j] = rows[j], rows[i]
+		}
+	}
+	if int64(len(rows)) > n {
+		rows = rows[:n]
 	}
 	return rows
 }

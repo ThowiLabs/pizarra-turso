@@ -1097,19 +1097,45 @@ func (db *DB) SendMessage(ctx context.Context, boardID int64, boardName, author,
 }
 
 // ListMessages lista mensajes con id > since (watermark del hook,
-// 0 = todos), ordenados por id, límite 50. Con all=true, todos
-// los ámbitos; con boardID>0, solo esa pizarra; con boardID 0 y
-// all=false, solo los globales.
-func (db *DB) ListMessages(ctx context.Context, boardID, since int64, all bool) ([]Message, error) {
+// 0 = todos), ordenados por id. limit <= 0 = 50, máx 50. Con
+// last > 0 (máx 50), trae solo los últimos n, devueltos en
+// orden cronológico. Con all=true, todos los ámbitos; con
+// boardID>0, solo esa pizarra; con boardID 0 y all=false, solo
+// los globales.
+func (db *DB) ListMessages(ctx context.Context, boardID, since int64, all bool, limit, last int64) ([]Message, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	if last < 0 {
+		last = 0
+	}
+	if last > 50 {
+		last = 50
+	}
 	var res turso.Result
 	var err error
-	switch {
-	case all:
-		res, err = db.client.Query(ctx, "SELECT id, board_id, author, body, note_id, note_board, reply_to, created_at FROM messages WHERE id > ? ORDER BY id LIMIT 50", since)
-	case boardID > 0:
-		res, err = db.client.Query(ctx, "SELECT id, board_id, author, body, note_id, note_board, reply_to, created_at FROM messages WHERE board_id = ? AND id > ? ORDER BY id LIMIT 50", boardID, since)
-	default:
-		res, err = db.client.Query(ctx, "SELECT id, board_id, author, body, note_id, note_board, reply_to, created_at FROM messages WHERE board_id IS NULL AND id > ? ORDER BY id LIMIT 50", since)
+	cols := "SELECT id, board_id, author, body, note_id, note_board, reply_to, created_at FROM messages "
+	if last > 0 {
+		switch {
+		case all:
+			res, err = db.client.Query(ctx, cols+"WHERE id > ? ORDER BY id DESC LIMIT ?", since, last)
+		case boardID > 0:
+			res, err = db.client.Query(ctx, cols+"WHERE board_id = ? AND id > ? ORDER BY id DESC LIMIT ?", boardID, since, last)
+		default:
+			res, err = db.client.Query(ctx, cols+"WHERE board_id IS NULL AND id > ? ORDER BY id DESC LIMIT ?", since, last)
+		}
+	} else {
+		switch {
+		case all:
+			res, err = db.client.Query(ctx, cols+"WHERE id > ? ORDER BY id LIMIT ?", since, limit)
+		case boardID > 0:
+			res, err = db.client.Query(ctx, cols+"WHERE board_id = ? AND id > ? ORDER BY id LIMIT ?", boardID, since, limit)
+		default:
+			res, err = db.client.Query(ctx, cols+"WHERE board_id IS NULL AND id > ? ORDER BY id LIMIT ?", since, limit)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -1122,7 +1148,12 @@ func (db *DB) ListMessages(ctx context.Context, boardID, since int64, all bool) 
 		}
 		msgs = append(msgs, m)
 	}
-	// Resolver el nombre del tablero para los mensajes de pizarra.
+	if last > 0 {
+		// --last trae por id desc; devolver en orden cronológico.
+		for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+			msgs[i], msgs[j] = msgs[j], msgs[i]
+		}
+	} // Resolver el nombre del tablero para los mensajes de pizarra.
 	for i := range msgs {
 		if msgs[i].BoardID > 0 {
 			if b, found, err := db.GetBoardByID(ctx, msgs[i].BoardID); err != nil {
