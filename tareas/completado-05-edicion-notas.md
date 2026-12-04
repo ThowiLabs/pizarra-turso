@@ -23,4 +23,4 @@ tableros completos, para ahorrar tokens.
 
 - `go test -count=1 ./...`, `go vet`, `gofmt` limpios.
 - Sin pruebas en vivo contra Turso (sin credenciales): mocks.
-- Sin secretos en repo, sin push.
+- Sin secretos en repo.

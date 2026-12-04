@@ -137,6 +137,9 @@ Ninguna nueva. Solo stdlib salvo bcrypt (ya estaba).
   (test-ejec-a) y 4 (test-ejec-b, por auto-borrado con
   su propio token tras login con la clave de la prueba).
   La base sigue con esos datos de prueba.
+  Corrección posterior: la limpieza en vivo se hizo con las
+  credenciales reenviadas (commit 6a79a85): DM 2, mensajes 3 y 4,
+  nota 2, tablero 2 y usuarios 3 y 4 borrados; la base quedó vacía.
 
 # Estado de seguridad
 

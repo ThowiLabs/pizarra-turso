@@ -1,7 +1,7 @@
 # 008 — Ahorro de tokens en el resto (tarea 07)
 
 Fecha: 2026-12-04
-Estado: completado (commit local, sin push)
+Estado: completado
 
 ## Objetivo
 
@@ -94,7 +94,7 @@ y README.
 - Verificación en vivo contra Turso de las tareas 05, 06 y
   07 (coordinador, con credenciales).
 - Próximo push a `main` calculará `v0.1.1` (release
-  automática); no pushear sin orden del usuario.
+  automática); push autorizado por el usuario.
 - Pendientes fuera de estas tareas: token de bot de Telegram
   + chat id para el aviso; decisión del usuario sobre si
   Turso reemplaza el goal D1; decisión sobre el zip local

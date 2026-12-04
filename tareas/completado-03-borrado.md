@@ -1,7 +1,6 @@
 # Tarea 03 — Borrados por id con confirmación y --auth-token
 
-Estado: en proceso 2026-12-04 (código, tests y docs
-terminados; limpieza en vivo pendiente de credenciales).
+Estado: completado 2026-12-04 (código, tests, docs y limpieza en vivo).
 Objetivo: añadir borrados para notas, tableros, mensajes,
 DMs y usuarios, y con ellos limpiar los datos de la
 prueba en vivo del 2026-12-04 (usuarios test-ejec-a id 3

@@ -97,5 +97,5 @@ encontrar algo.
 
 # Próximos pasos
 
-- Commit de la tarea 05 en main, sin push.
+- Commit de la tarea 05 en main.
 - Seguir con la tarea 06.

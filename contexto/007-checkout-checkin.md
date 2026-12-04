@@ -1,7 +1,7 @@
 # 007 — Bajar, editar y subir notas como .md (tarea 06)
 
 Fecha: 2026-12-04
-Estado: completado (commit local, sin push)
+Estado: completado
 
 ## Objetivo
 

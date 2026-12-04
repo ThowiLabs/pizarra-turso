@@ -242,5 +242,5 @@ Ninguna nueva. Solo stdlib salvo bcrypt (ya estaba).
 2. Pushear desde el host ARM (no desde esta VM): al hacer push
    a main, el workflow crea el tag v0.1.0 (no hay tags) y el
    Release con los 5 binarios + SHA256SUMS. Commits 5b375aa y
-   6a79a85 (tarea 03) siguen sin pushear: van en el mismo push.
+   6a79a85 (tarea 03) van en el mismo push.
 3. Probar el hook con el binario y el flujo de token en archivo.

@@ -114,7 +114,7 @@ humana en la primera ejecución.
   EXISTS), migra messages.board_id si hace falta y
   comprueba columnas con pragma_table_info. El binario
   arranca y crea todo solo, sin prompts.
-- Repo privado. README y todo el repo limpios, como si
+- Repo público desde 2026-12-04. README y todo el repo limpios, como si
   fueran públicos: sin nombres personales, sin URLs ni
   tokens reales, solo placeholders genéricos
   (libsql://TU-BASE.turso.io, TU-TOKEN) y ejemplos con
