@@ -75,6 +75,8 @@ func run(ctx context.Context, args []string) error {
 		return cmdRegister(ctx, g, rest[1:])
 	case "login":
 		return cmdLogin(ctx, g, rest[1:])
+	case "user":
+		return cmdUser(ctx, g, rest[1:])
 	case "board":
 		return cmdBoard(ctx, g, rest[1:])
 	case "note":
@@ -98,11 +100,15 @@ func printUsage(w *os.File) {
 	fmt.Fprintln(w, "Comandos:")
 	fmt.Fprintln(w, "  register  Registrar un usuario/agente")
 	fmt.Fprintln(w, "  login     Comprobar credenciales y mostrar el token")
-	fmt.Fprintln(w, "  board     Gestionar tableros (list, create, rename)")
-	fmt.Fprintln(w, "  note      Gestionar notas (add, list)")
-	fmt.Fprintln(w, "  chat      Gestionar mensajes (send, list; global o por pizarra)")
-	fmt.Fprintln(w, "  dm        Mensajes directos (send, inbox, list, read)")
+	fmt.Fprintln(w, "  user      Borrar un usuario (delete, solo uno mismo)")
+	fmt.Fprintln(w, "  board     Gestionar tableros (list, create, rename, delete)")
+	fmt.Fprintln(w, "  note      Gestionar notas (add, list, delete)")
+	fmt.Fprintln(w, "  chat      Gestionar mensajes (send, list, delete; global o por pizarra)")
+	fmt.Fprintln(w, "  dm        Mensajes directos (send, inbox, list, read, delete)")
 	fmt.Fprintln(w, "  secret    Secretos entre agentes (set, get, list, delete)")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Los borrados exigen --auth-token y --yes como confirmación")
+	fmt.Fprintln(w, "explícita, y devuelven {\"deleted\": true, \"id\": ...} con --json.")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Conexión (en orden): flags --url/--token, variables")
 	fmt.Fprintln(w, "TURSO_DATABASE_URL y TURSO_AUTH_TOKEN, valores embebidos por")
@@ -166,6 +172,16 @@ func openForOpts(ctx context.Context, o allOpts) (*DB, error) {
 		return nil, err
 	}
 	return OpenDB(ctx, cfg)
+}
+
+// confirmDelete exige --yes como confirmación explícita del
+// borrado. Sin --yes no se borra nada: el comando solo explica
+// lo que haría, para que un borrado no ocurra por un typo en --id.
+func confirmDelete(yes bool) error {
+	if !yes {
+		return errors.New("borrado sin confirmar: usa --yes")
+	}
+	return nil
 }
 
 // parseSince resuelve --since / --after (alias). 0 = sin filtro.
@@ -337,17 +353,146 @@ func cmdLogin(ctx context.Context, g allOpts, args []string) error {
 	return nil
 }
 
+// --- user ---
+
+// cmdUser borra un usuario. Solo uno mismo: el token de agente
+// debe ser del usuario que se borra; borrar a otro agente está
+// prohibido. Al borrarlo se borran también sus DMs y sus
+// secretos (ver DeleteUser); sus mensajes de chat conservan el
+// nombre del autor como texto.
+func cmdUser(ctx context.Context, g allOpts, args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.Fprintln(os.Stdout, "Uso: pizarra user <delete> [flags]")
+		fmt.Fprintln(os.Stdout, "  user delete --id <id> --yes  (o --name <nombre>)")
+		fmt.Fprintln(os.Stdout, "Solo puedes borrar tu propio usuario (con --auth-token).")
+		return nil
+	}
+	if args[0] != "delete" {
+		return fmt.Errorf("subcomando de user desconocido %q (usa: pizarra user --help)", args[0])
+	}
+	fs := flag.NewFlagSet("user delete", flag.ContinueOnError)
+	id := fs.Int64("id", 0, "id del usuario (preferido)")
+	name := fs.String("name", "", "nombre del usuario")
+	yes := fs.Bool("yes", false, "confirmar el borrado")
+	fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+	fs.SetOutput(os.Stderr)
+	if help, err := helpFlag(fs, args[1:]); err != nil {
+		return err
+	} else if help {
+		fmt.Fprintln(os.Stdout, "Uso: pizarra user delete --id <id> --yes  (o --name <nombre>)")
+		return nil
+	}
+	o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+	if err := confirmDelete(*yes); err != nil {
+		return err
+	}
+	db, err := openForOpts(ctx, o)
+	if err != nil {
+		return err
+	}
+	me, err := requireAgent(ctx, db, o)
+	if err != nil {
+		return err
+	}
+	var target User
+	if *id > 0 {
+		u, found, err := db.FindUserByID(ctx, *id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("usuario con id %d no existe", *id)
+		}
+		target = u
+	} else if *name != "" {
+		u, found, err := db.FindUserByName(ctx, *name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("usuario %q no existe", *name)
+		}
+		target = u
+	} else {
+		return errors.New("falta --id o --name")
+	}
+	if target.ID != me.ID {
+		return errors.New("solo puedes borrar tu propio usuario")
+	}
+	deleted, err := db.DeleteUser(ctx, target.ID)
+	if err != nil {
+		return err
+	}
+	if !deleted {
+		return fmt.Errorf("usuario con id %d no existe", target.ID)
+	}
+	if o.json {
+		return printJSON(deleteOut{Deleted: true, ID: target.ID})
+	}
+	fmt.Fprintf(os.Stdout, "usuario %d eliminado\n", target.ID)
+	return nil
+}
+
 // --- board ---
 
 func cmdBoard(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra board <list|create|rename> [flags]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra board <list|create|rename|delete> [flags]")
 		fmt.Fprintln(os.Stdout, "  board list")
 		fmt.Fprintln(os.Stdout, "  board create --name <nombre>")
 		fmt.Fprintln(os.Stdout, "  board rename --id <id> --name <nuevo>  (o --board <nombre actual>)")
+		fmt.Fprintln(os.Stdout, "  board delete --id <id> --yes  (borra en cascada sus notas y mensajes)")
 		return nil
 	}
 	switch args[0] {
+	case "delete":
+		fs := flag.NewFlagSet("board delete", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id del tablero (preferido)")
+		board := fs.String("board", "", "nombre del tablero (fallback si no hay --id)")
+		yes := fs.Bool("yes", false, "confirmar el borrado")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra board delete --id <id> --yes  (o --board <nombre>)")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := confirmDelete(*yes); err != nil {
+			return err
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		if _, err := requireAgent(ctx, db, o); err != nil {
+			return err
+		}
+		var boardID int64
+		if *id > 0 {
+			boardID = *id
+		} else if *board != "" {
+			b, err := db.ResolveBoard(ctx, 0, *board)
+			if err != nil {
+				return err
+			}
+			boardID = b.ID
+		} else {
+			return errors.New("falta --id o --board")
+		}
+		deleted, err := db.DeleteBoard(ctx, boardID)
+		if err != nil {
+			return err
+		}
+		if !deleted {
+			return fmt.Errorf("tablero con id %d no existe", boardID)
+		}
+		if o.json {
+			return printJSON(deleteOut{Deleted: true, ID: boardID})
+		}
+		fmt.Fprintf(os.Stdout, "tablero %d eliminado\n", boardID)
+		return nil
 	case "list":
 		fs := flag.NewFlagSet("board list", flag.ContinueOnError)
 		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
@@ -463,12 +608,51 @@ func cmdBoard(ctx context.Context, g allOpts, args []string) error {
 
 func cmdNote(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra note <add|list> [flags]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra note <add|list|delete> [flags]")
 		fmt.Fprintln(os.Stdout, "  note add --board-id <id> --title <título> --body <cuerpo> [--author <autor>]")
 		fmt.Fprintln(os.Stdout, "  note list --board-id <id> [--since <id>]")
+		fmt.Fprintln(os.Stdout, "  note delete --id <id> --yes  (las referencias a la nota se anulan, no se borra el chat)")
 		return nil
 	}
 	switch args[0] {
+	case "delete":
+		fs := flag.NewFlagSet("note delete", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id de la nota")
+		yes := fs.Bool("yes", false, "confirmar el borrado")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note delete --id <id> --yes")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := confirmDelete(*yes); err != nil {
+			return err
+		}
+		if *id <= 0 {
+			return errors.New("falta --id válido")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		if _, err := requireAgent(ctx, db, o); err != nil {
+			return err
+		}
+		deleted, err := db.DeleteNote(ctx, *id)
+		if err != nil {
+			return err
+		}
+		if !deleted {
+			return fmt.Errorf("nota con id %d no existe", *id)
+		}
+		if o.json {
+			return printJSON(deleteOut{Deleted: true, ID: *id})
+		}
+		fmt.Fprintf(os.Stdout, "nota %d eliminada\n", *id)
+		return nil
 	case "add":
 		fs := flag.NewFlagSet("note add", flag.ContinueOnError)
 		boardID := fs.Int64("board-id", 0, "id del tablero (preferido)")
@@ -564,13 +748,52 @@ func cmdNote(ctx context.Context, g allOpts, args []string) error {
 
 func cmdChat(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra chat <send|list> [flags]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra chat <send|list|delete> [flags]")
 		fmt.Fprintln(os.Stdout, "  chat send --body <mensaje> [--board-id <id>] [--author <autor>] [--note <id>] [--note-board <tablero>] [--reply-to <id>]")
 		fmt.Fprintln(os.Stdout, "  chat list [--board-id <id>] [--all] [--since <id>]")
+		fmt.Fprintln(os.Stdout, "  chat delete --id <id> --yes  (las respuestas se quedan, con reply_to anulado)")
 		fmt.Fprintln(os.Stdout, "Sin --board-id, send y list son globales.")
 		return nil
 	}
 	switch args[0] {
+	case "delete":
+		fs := flag.NewFlagSet("chat delete", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id del mensaje")
+		yes := fs.Bool("yes", false, "confirmar el borrado")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra chat delete --id <id> --yes")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := confirmDelete(*yes); err != nil {
+			return err
+		}
+		if *id <= 0 {
+			return errors.New("falta --id válido")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		if _, err := requireAgent(ctx, db, o); err != nil {
+			return err
+		}
+		deleted, err := db.DeleteMessage(ctx, *id)
+		if err != nil {
+			return err
+		}
+		if !deleted {
+			return fmt.Errorf("mensaje con id %d no existe", *id)
+		}
+		if o.json {
+			return printJSON(deleteOut{Deleted: true, ID: *id})
+		}
+		fmt.Fprintf(os.Stdout, "mensaje %d eliminado\n", *id)
+		return nil
 	case "send":
 		fs := flag.NewFlagSet("chat send", flag.ContinueOnError)
 		boardID := fs.Int64("board-id", 0, "id del tablero (0 = global)")
@@ -702,15 +925,55 @@ func cmdChat(ctx context.Context, g allOpts, args []string) error {
 
 func cmdDM(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra dm <send|inbox|list|read> [flags]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra dm <send|inbox|list|read|delete> [flags]")
 		fmt.Fprintln(os.Stdout, "  dm send --to <id|nombre> --body <mensaje> [--note <id>] [--reply-to <id>]")
 		fmt.Fprintln(os.Stdout, "  dm inbox [--unread] [--since <id>]")
 		fmt.Fprintln(os.Stdout, "  dm list --with <id|nombre> [--since <id>]")
 		fmt.Fprintln(os.Stdout, "  dm read --id <id>")
+		fmt.Fprintln(os.Stdout, "  dm delete --id <id> --yes  (solo un participante)")
 		fmt.Fprintln(os.Stdout, "DM exige --auth-token.")
 		return nil
 	}
 	switch args[0] {
+	case "delete":
+		fs := flag.NewFlagSet("dm delete", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id del mensaje directo")
+		yes := fs.Bool("yes", false, "confirmar el borrado")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra dm delete --id <id> --yes")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := confirmDelete(*yes); err != nil {
+			return err
+		}
+		if *id <= 0 {
+			return errors.New("falta --id válido")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		me, err := requireAgent(ctx, db, o)
+		if err != nil {
+			return err
+		}
+		deleted, err := db.DeleteDM(ctx, *id, me.ID)
+		if err != nil {
+			return err
+		}
+		if !deleted {
+			return fmt.Errorf("mensaje directo con id %d no existe", *id)
+		}
+		if o.json {
+			return printJSON(deleteOut{Deleted: true, ID: *id})
+		}
+		fmt.Fprintf(os.Stdout, "mensaje directo %d eliminado\n", *id)
+		return nil
 	case "send":
 		fs := flag.NewFlagSet("dm send", flag.ContinueOnError)
 		to := fs.String("to", "", "destinatario: id o nombre")

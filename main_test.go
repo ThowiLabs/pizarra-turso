@@ -633,3 +633,224 @@ func TestMigration_MessagesBoardNullable(t *testing.T) {
 		t.Fatalf("chat list tras migración: %q err %v", out, err)
 	}
 }
+
+// --- borrados (tarea 03) ---
+
+func TestDelete_NotaMensajeSinYesYInexistente(t *testing.T) {
+	srv := newMockServer(t)
+	defer srv.Close()
+	tok := registerAgent(t, srv.URL, "agente-ejemplo")
+	base := append(mockArgs(srv.URL), "--auth-token", tok)
+	if _, err := captureRun(t, append(base, "board", "create", "--name", "general")); err != nil {
+		t.Fatalf("board create: %v", err)
+	}
+	if _, err := captureRun(t, append(base, "note", "add", "--board-id", "1", "--title", "Nota 1", "--body", "cuerpo", "--author", "agente-ejemplo")); err != nil {
+		t.Fatalf("note add: %v", err)
+	}
+	// Sin --yes no se borra nada.
+	if _, err := captureRun(t, append(base, "note", "delete", "--id", "1")); err == nil {
+		t.Error("borrar sin --yes debe fallar")
+	} else if !strings.Contains(err.Error(), "--yes") {
+		t.Errorf("error esperado sobre --yes, got %v", err)
+	}
+	out, err := captureRunJSON(t, append(base, "--json", "note", "list", "--board-id", "1"))
+	if err != nil {
+		t.Fatalf("note list: %v", err)
+	}
+	var notes []noteOut
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &notes); err != nil || len(notes) != 1 {
+		t.Fatalf("sin --yes la nota debe seguir: %q", out)
+	}
+	// Borrar algo inexistente falla con error claro.
+	for _, args := range [][]string{
+		{"note", "delete", "--id", "99", "--yes"},
+		{"chat", "delete", "--id", "99", "--yes"},
+		{"board", "delete", "--id", "99", "--yes"},
+		{"dm", "delete", "--id", "99", "--yes"},
+	} {
+		if _, err := captureRun(t, append(base, args...)); err == nil {
+			t.Errorf("borrar inexistente %v debe fallar", args)
+		} else if !strings.Contains(err.Error(), "no existe") {
+			t.Errorf("borrar inexistente %v: error esperado 'no existe', got %v", args, err)
+		}
+	}
+	// Borrar sin --auth-token falla.
+	if _, err := captureRun(t, append(mockArgs(srv.URL), "note", "delete", "--id", "1", "--yes")); err == nil {
+		t.Error("borrar sin --auth-token debe fallar")
+	}
+}
+
+func TestDelete_NotaAnulaReferenciasYMantieneChat(t *testing.T) {
+	srv := newMockServer(t)
+	defer srv.Close()
+	tok := registerAgent(t, srv.URL, "agente-ejemplo")
+	base := append(mockArgs(srv.URL), "--auth-token", tok)
+	if _, err := captureRun(t, append(base, "board", "create", "--name", "general")); err != nil {
+		t.Fatalf("board create: %v", err)
+	}
+	if _, err := captureRun(t, append(base, "note", "add", "--board-id", "1", "--title", "Nota 1", "--body", "cuerpo", "--author", "agente-ejemplo")); err != nil {
+		t.Fatalf("note add: %v", err)
+	}
+	// Mensaje global que referencia la nota y mensaje en pizarra.
+	if _, err := captureRun(t, append(base, "chat", "send", "--body", "aviso", "--note", "1")); err != nil {
+		t.Fatalf("chat send global con nota: %v", err)
+	}
+	if _, err := captureRun(t, append(base, "chat", "send", "--board-id", "1", "--body", "hola", "--note", "1")); err != nil {
+		t.Fatalf("chat send pizarra con nota: %v", err)
+	}
+	// Borrar la nota: JSON {"deleted": true, "id": 1}.
+	out, err := captureRunJSON(t, append(base, "--json", "note", "delete", "--id", "1", "--yes"))
+	if err != nil {
+		t.Fatalf("note delete: %v", err)
+	}
+	var del deleteOut
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &del); err != nil || !del.Deleted || del.ID != 1 {
+		t.Fatalf("note delete JSON: %q err %v", out, err)
+	}
+	// La nota ya no está, pero los 2 mensajes siguen, sin referencia.
+	out, err = captureRunJSON(t, append(base, "--json", "note", "list", "--board-id", "1"))
+	if err != nil {
+		t.Fatalf("note list tras delete: %v", err)
+	}
+	var notes []noteOut
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &notes); err != nil || len(notes) != 0 {
+		t.Fatalf("note list tras delete debe ser vacía: %q", out)
+	}
+	out, err = captureRunJSON(t, append(base, "--json", "chat", "list", "--all"))
+	if err != nil {
+		t.Fatalf("chat list --all tras delete de nota: %v", err)
+	}
+	var msgs []messageOut
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &msgs); err != nil || len(msgs) != 2 {
+		t.Fatalf("los mensajes deben seguir tras borrar la nota: %q", out)
+	}
+	for _, m := range msgs {
+		if m.NoteID != nil {
+			t.Errorf("la referencia a la nota borrada debe anularse: %+v", m)
+		}
+	}
+	// Borrar los mensajes: la respuesta a uno se queda sin reply_to.
+	if _, err := captureRun(t, append(base, "chat", "send", "--body", "respuesta", "--reply-to", "1")); err != nil {
+		t.Fatalf("chat send reply: %v", err)
+	}
+	if _, err := captureRun(t, append(base, "--json", "chat", "delete", "--id", "1", "--yes")); err != nil {
+		t.Fatalf("chat delete 1: %v", err)
+	}
+	out, err = captureRunJSON(t, append(base, "--json", "chat", "list", "--all"))
+	if err != nil {
+		t.Fatalf("chat list tras delete: %v", err)
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &msgs); err != nil || len(msgs) != 2 {
+		t.Fatalf("tras borrar el mensaje 1 deben quedar 2: %q", out)
+	}
+	for _, m := range msgs {
+		if m.Body == "respuesta" && m.ReplyTo != nil {
+			t.Errorf("la respuesta debe quedar con reply_to nulo: %+v", m)
+		}
+	}
+}
+
+func TestDelete_BoardCascada(t *testing.T) {
+	srv := newMockServer(t)
+	defer srv.Close()
+	tok := registerAgent(t, srv.URL, "agente-ejemplo")
+	base := append(mockArgs(srv.URL), "--auth-token", tok)
+	if _, err := captureRun(t, append(base, "board", "create", "--name", "general")); err != nil {
+		t.Fatalf("board create: %v", err)
+	}
+	if _, err := captureRun(t, append(base, "note", "add", "--board-id", "1", "--title", "Nota 1", "--body", "cuerpo", "--author", "agente-ejemplo")); err != nil {
+		t.Fatalf("note add: %v", err)
+	}
+	if _, err := captureRun(t, append(base, "chat", "send", "--board-id", "1", "--body", "en pizarra", "--note", "1")); err != nil {
+		t.Fatalf("chat send pizarra: %v", err)
+	}
+	// Mensaje global que referencia la nota del tablero.
+	if _, err := captureRun(t, append(base, "chat", "send", "--body", "aviso global", "--note", "1")); err != nil {
+		t.Fatalf("chat send global con nota: %v", err)
+	}
+	// Borrar el tablero: notas y mensajes de esa pizarra se van;
+	// el mensaje global se queda, sin referencia a la nota.
+	out, err := captureRunJSON(t, append(base, "--json", "board", "delete", "--id", "1", "--yes"))
+	if err != nil {
+		t.Fatalf("board delete: %v", err)
+	}
+	var del deleteOut
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &del); err != nil || !del.Deleted || del.ID != 1 {
+		t.Fatalf("board delete JSON: %q err %v", out, err)
+	}
+	out, err = captureRunJSON(t, append(base, "--json", "board", "list"))
+	if err != nil {
+		t.Fatalf("board list tras delete: %v", err)
+	}
+	var boards []boardOut
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &boards); err != nil || len(boards) != 0 {
+		t.Fatalf("board list tras delete debe ser vacía: %q", out)
+	}
+	if _, err := captureRun(t, append(base, "note", "list", "--board-id", "1")); err == nil {
+		t.Error("listar notas de un tablero borrado debe fallar")
+	}
+	out, err = captureRunJSON(t, append(base, "--json", "chat", "list", "--all"))
+	if err != nil {
+		t.Fatalf("chat list --all tras delete de tablero: %v", err)
+	}
+	var msgs []messageOut
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &msgs); err != nil || len(msgs) != 1 || msgs[0].Body != "aviso global" || msgs[0].NoteID != nil {
+		t.Fatalf("tras borrar el tablero solo debe quedar el global sin referencia: %q", out)
+	}
+}
+
+func TestDelete_DM_YUsuario(t *testing.T) {
+	srv := newMockServer(t)
+	defer srv.Close()
+	tokA := registerAgent(t, srv.URL, "agente-a")
+	tokB := registerAgent(t, srv.URL, "agente-b")
+	tokC := registerAgent(t, srv.URL, "agente-c")
+	baseA := append(mockArgs(srv.URL), "--auth-token", tokA)
+	baseB := append(mockArgs(srv.URL), "--auth-token", tokB)
+	baseC := append(mockArgs(srv.URL), "--auth-token", tokC)
+	if _, err := captureRun(t, append(baseA, "--json", "dm", "send", "--to", "agente-b", "--body", "hola B")); err != nil {
+		t.Fatalf("dm send: %v", err)
+	}
+	// Un tercero no puede borrar el DM.
+	if _, err := captureRun(t, append(baseC, "dm", "delete", "--id", "1", "--yes")); err == nil {
+		t.Error("un no participante no debe poder borrar el DM")
+	}
+	// El destinatario sí.
+	if _, err := captureRun(t, append(baseB, "--json", "dm", "delete", "--id", "1", "--yes")); err != nil {
+		t.Fatalf("dm delete por destinatario: %v", err)
+	}
+	out, err := captureRunJSON(t, append(baseB, "--json", "dm", "inbox"))
+	if err != nil {
+		t.Fatalf("dm inbox tras delete: %v", err)
+	}
+	var inbox []dmOut
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &inbox); err != nil || len(inbox) != 0 {
+		t.Fatalf("dm inbox tras delete debe ser vacío: %q", out)
+	}
+	// Borrar a otro usuario está prohibido.
+	if _, err := captureRun(t, append(baseA, "user", "delete", "--id", "2", "--yes")); err == nil {
+		t.Error("borrar a otro usuario debe fallar")
+	} else if !strings.Contains(err.Error(), "solo puedes borrar tu propio usuario") {
+		t.Errorf("error esperado de solo-uno-mismo, got %v", err)
+	}
+	// Borrar usuario inexistente falla.
+	if _, err := captureRun(t, append(baseA, "user", "delete", "--id", "99", "--yes")); err == nil {
+		t.Error("borrar usuario inexistente debe fallar")
+	}
+	// Auto-borrado de B: ya no puede hacer login.
+	if _, err := captureRun(t, append(baseB, "--json", "user", "delete", "--id", "2", "--yes")); err != nil {
+		t.Fatalf("user delete propio: %v", err)
+	}
+	if _, err := captureRun(t, append(mockArgs(srv.URL), "login", "--name", "agente-b", "--password", "clave-secreta-1")); err == nil {
+		t.Error("tras borrar el usuario, el login debe fallar")
+	} else if !strings.Contains(err.Error(), "credenciales inválidas") {
+		t.Errorf("login tras borrado: error esperado 'credenciales inválidas', got %v", err)
+	}
+	// A sigue existiendo y puede auto-borrarse por nombre.
+	if _, err := captureRun(t, append(baseA, "user", "delete", "--name", "agente-a", "--yes")); err != nil {
+		t.Fatalf("user delete propio por nombre: %v", err)
+	}
+	if _, err := captureRun(t, append(mockArgs(srv.URL), "login", "--name", "agente-a", "--password", "clave-secreta-1")); err == nil {
+		t.Error("tras borrar A, su login debe fallar")
+	}
+}

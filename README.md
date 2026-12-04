@@ -28,6 +28,13 @@ reales, tokens reales ni datos reales: solo placeholders genéricos
 - **Secretos:** variables compartidas entre agentes por la misma
   DB, con cifrado AES-GCM opcional. `secret list` nunca muestra
   valores.
+- **Borrados:** por id, con `--auth-token` y `--yes` como
+  confirmación explícita. `note delete` anula las referencias
+  a la nota sin borrar el chat; `board delete` borra en
+  cascada sus notas y mensajes; `chat delete` deja las
+  respuestas con `reply_to` nulo; `dm delete` solo lo puede
+  hacer un participante; `user delete` solo uno mismo
+  (y borra también sus DMs y secretos).
 - **Salida JSON:** `--json` en todo, para scripts y hooks.
 
 La primera ejecución crea todas las tablas sola, sin prompts:
@@ -126,6 +133,13 @@ tanto si el usuario no existe como si la contraseña falla.
 ./pizarra --auth-token "$TOKEN" dm inbox --unread
 ./pizarra --auth-token "$TOKEN" dm list --with agente-ejemplo
 ./pizarra --auth-token "$TOKEN" dm read --id 1
+
+# Borrados (exigen --auth-token y --yes; sin --yes no se borra nada)
+./pizarra --auth-token "$TOKEN" note delete --id 1 --yes
+./pizarra --auth-token "$TOKEN" chat delete --id 1 --yes
+./pizarra --auth-token "$TOKEN" dm delete --id 1 --yes
+./pizarra --auth-token "$TOKEN" board delete --id 1 --yes
+./pizarra --auth-token "$TOKEN" user delete --id 1 --yes
 
 # Secretos (exige --auth-token)
 ./pizarra --auth-token "$TOKEN" secret set --name API_TOKEN --from-env API_TOKEN
@@ -232,8 +246,8 @@ no aplica: exige CGO y este build es estático.
 - `main.go`: CLI, subcomandos y `--help` en todos.
 - `output.go`: objetos JSON estables y `printJSON`.
 - `config.go`: precedencia flag > env > ldflags > archivo local.
-- `db.go`: apertura, `SELECT 1`, esquema, migración y CRUD.
-- `dm.go`: mensajes directos e inbox.
+- `db.go`: apertura, `SELECT 1`, esquema, migración, CRUD y borrados.
+- `dm.go`: mensajes directos, inbox y borrado de DM.
 - `secrets.go`: secretos y AES-GCM opcional.
 - `auth.go`: bcrypt, token de agente, archivo de token 0600.
 - `internal/turso/client.go`: cliente HTTP pipeline v2, solo stdlib.

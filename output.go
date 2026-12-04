@@ -102,6 +102,12 @@ type secretDeleteOut struct {
 	Deleted bool   `json:"deleted"`
 }
 
+// deleteOut es la respuesta JSON de los borrados por id.
+type deleteOut struct {
+	Deleted bool  `json:"deleted"`
+	ID      int64 `json:"id"`
+}
+
 func toBoardOut(b Board) boardOut {
 	return boardOut{ID: b.ID, Name: b.Name, CreatedAt: b.CreatedAt}
 }

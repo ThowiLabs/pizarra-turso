@@ -454,6 +454,86 @@ func (db *DB) RenameBoard(ctx context.Context, id int64, newName string) (Board,
 	return b, nil
 }
 
+// DeleteBoard borra un tablero por id, en cascada: las referencias
+// a sus notas en mensajes globales se anulan (note_id NULL,
+// note_board ”), los mensajes de esa pizarra y sus notas se
+// borran, y por último el tablero. Los mensajes de otras
+// pizarras no se tocan. Devuelve found=false si no existe.
+// deuda-tecnica: ListNotes pagina de 50 en 50; un tablero con
+// muchas notas tarda más, pero se borran todas, sin límite total.
+func (db *DB) DeleteBoard(ctx context.Context, id int64) (bool, error) {
+	b, found, err := db.GetBoardByID(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+	// Notas del tablero, paginando con since hasta agotarlas.
+	var since int64
+	for {
+		notes, err := db.ListNotes(ctx, id, since)
+		if err != nil {
+			return false, err
+		}
+		if len(notes) == 0 {
+			break
+		}
+		for _, n := range notes {
+			if _, err := db.client.Execute(ctx, "UPDATE messages SET note_id = NULL, note_board = '' WHERE note_id = ?", n.ID); err != nil {
+				return false, err
+			}
+			if _, err := db.client.Execute(ctx, "UPDATE direct_messages SET note_id = NULL WHERE note_id = ?", n.ID); err != nil {
+				return false, err
+			}
+			since = n.ID
+		}
+	}
+	// Referencias al tablero en sí (mensaje global con note_board
+	// y sin nota): se anulan, no se borra el mensaje.
+	if _, err := db.client.Execute(ctx, "UPDATE messages SET note_board = '' WHERE note_board = ?", b.Name); err != nil {
+		return false, err
+	}
+	if _, err := db.client.Execute(ctx, "DELETE FROM messages WHERE board_id = ?", id); err != nil {
+		return false, err
+	}
+	if _, err := db.client.Execute(ctx, "DELETE FROM notes WHERE board_id = ?", id); err != nil {
+		return false, err
+	}
+	res, err := db.client.Execute(ctx, "DELETE FROM boards WHERE id = ?", id)
+	if err != nil {
+		return false, err
+	}
+	return res.Affected > 0, nil
+}
+
+// DeleteUser borra un usuario por id. Cascada documentada: se
+// borran sus DMs (enviados y recibidos) y sus secretos; los
+// mensajes de chat conservan el nombre del autor como texto
+// (no tienen FK a users). Devuelve found=false si no existe.
+// Quién puede borrar a quién lo decide el CLI (solo uno mismo).
+func (db *DB) DeleteUser(ctx context.Context, id int64) (bool, error) {
+	if _, found, err := db.FindUserByID(ctx, id); err != nil {
+		return false, err
+	} else if !found {
+		return false, nil
+	}
+	if _, err := db.client.Execute(ctx, "DELETE FROM direct_messages WHERE sender_id = ?", id); err != nil {
+		return false, err
+	}
+	if _, err := db.client.Execute(ctx, "DELETE FROM direct_messages WHERE recipient_id = ?", id); err != nil {
+		return false, err
+	}
+	if _, err := db.client.Execute(ctx, "DELETE FROM secrets WHERE owner_id = ?", id); err != nil {
+		return false, err
+	}
+	res, err := db.client.Execute(ctx, "DELETE FROM users WHERE id = ?", id)
+	if err != nil {
+		return false, err
+	}
+	return res.Affected > 0, nil
+}
+
 // --- notas ---
 
 // Note es una nota de un tablero.
@@ -529,6 +609,29 @@ func (db *DB) ListNotes(ctx context.Context, boardID, since int64) ([]Note, erro
 		notes = append(notes, n)
 	}
 	return notes, nil
+}
+
+// DeleteNote borra una nota por id. Las referencias a la nota
+// en mensajes y DMs se anulan (note_id NULL, note_board ”) para
+// no borrar el historial de chat; la nota en sí desaparece.
+// Devuelve found=false si no existe.
+func (db *DB) DeleteNote(ctx context.Context, id int64) (bool, error) {
+	if _, found, err := db.GetNote(ctx, id); err != nil {
+		return false, err
+	} else if !found {
+		return false, nil
+	}
+	if _, err := db.client.Execute(ctx, "UPDATE messages SET note_id = NULL, note_board = '' WHERE note_id = ?", id); err != nil {
+		return false, err
+	}
+	if _, err := db.client.Execute(ctx, "UPDATE direct_messages SET note_id = NULL WHERE note_id = ?", id); err != nil {
+		return false, err
+	}
+	res, err := db.client.Execute(ctx, "DELETE FROM notes WHERE id = ?", id)
+	if err != nil {
+		return false, err
+	}
+	return res.Affected > 0, nil
 }
 
 // --- mensajes de chat ---
@@ -718,4 +821,23 @@ func (db *DB) ListMessages(ctx context.Context, boardID, since int64, all bool) 
 		}
 	}
 	return msgs, nil
+}
+
+// DeleteMessage borra un mensaje por id. Las respuestas a ese
+// mensaje se quedan, con reply_to anulado (NULL), para no borrar
+// el hilo. Devuelve found=false si no existe.
+func (db *DB) DeleteMessage(ctx context.Context, id int64) (bool, error) {
+	if _, found, err := db.GetMessage(ctx, id); err != nil {
+		return false, err
+	} else if !found {
+		return false, nil
+	}
+	if _, err := db.client.Execute(ctx, "UPDATE messages SET reply_to = NULL WHERE reply_to = ?", id); err != nil {
+		return false, err
+	}
+	res, err := db.client.Execute(ctx, "DELETE FROM messages WHERE id = ?", id)
+	if err != nil {
+		return false, err
+	}
+	return res.Affected > 0, nil
 }

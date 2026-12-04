@@ -312,6 +312,162 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 		return m.buildResponse(nil, nil, 0, 0, "")
 	}
 
+	// --- borrados: UPDATE de anulación de referencias y DELETE ---
+	if strings.HasPrefix(sql, "UPDATE messages SET note_id = NULL") {
+		id, _ := argInt(vals, isNull, 0)
+		var n int64
+		for _, msg := range m.messages {
+			if msg.noteID != nil && *msg.noteID == id {
+				msg.noteID = nil
+				msg.noteBoard = ""
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if strings.HasPrefix(sql, "UPDATE messages SET reply_to = NULL") {
+		id, _ := argInt(vals, isNull, 0)
+		var n int64
+		for _, msg := range m.messages {
+			if msg.replyTo != nil && *msg.replyTo == id {
+				msg.replyTo = nil
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if strings.HasPrefix(sql, "UPDATE messages SET note_board = ''") {
+		name := argStr(vals, isNull, 0)
+		var n int64
+		for _, msg := range m.messages {
+			if msg.noteBoard == name {
+				msg.noteBoard = ""
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if strings.HasPrefix(sql, "UPDATE direct_messages SET note_id = NULL") {
+		id, _ := argInt(vals, isNull, 0)
+		var n int64
+		for _, d := range m.dms {
+			if d.noteID != nil && *d.noteID == id {
+				d.noteID = nil
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if strings.HasPrefix(sql, "UPDATE direct_messages SET reply_to = NULL") {
+		id, _ := argInt(vals, isNull, 0)
+		var n int64
+		for _, d := range m.dms {
+			if d.replyTo != nil && *d.replyTo == id {
+				d.replyTo = nil
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM notes WHERE id = ?") {
+		id, _ := argInt(vals, isNull, 0)
+		if _, ok := m.notes[id]; ok {
+			delete(m.notes, id)
+			return m.buildResponse(nil, nil, 1, 0, "")
+		}
+		return m.buildResponse(nil, nil, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM notes WHERE board_id = ?") {
+		boardID, _ := argInt(vals, isNull, 0)
+		var n int64
+		for id, note := range m.notes {
+			if note.boardID == boardID {
+				delete(m.notes, id)
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM messages WHERE id = ?") {
+		id, _ := argInt(vals, isNull, 0)
+		if _, ok := m.messages[id]; ok {
+			delete(m.messages, id)
+			return m.buildResponse(nil, nil, 1, 0, "")
+		}
+		return m.buildResponse(nil, nil, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM messages WHERE board_id = ?") {
+		boardID, _ := argInt(vals, isNull, 0)
+		var n int64
+		for id, msg := range m.messages {
+			if msg.boardID == boardID {
+				delete(m.messages, id)
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM boards WHERE id = ?") {
+		id, _ := argInt(vals, isNull, 0)
+		if b, ok := m.boards[id]; ok {
+			delete(m.boardsByName, b.name)
+			delete(m.boards, id)
+			return m.buildResponse(nil, nil, 1, 0, "")
+		}
+		return m.buildResponse(nil, nil, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM direct_messages WHERE id = ?") {
+		id, _ := argInt(vals, isNull, 0)
+		if _, ok := m.dms[id]; ok {
+			delete(m.dms, id)
+			return m.buildResponse(nil, nil, 1, 0, "")
+		}
+		return m.buildResponse(nil, nil, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM direct_messages WHERE sender_id = ?") {
+		senderID, _ := argInt(vals, isNull, 0)
+		var n int64
+		for id, d := range m.dms {
+			if d.senderID == senderID {
+				delete(m.dms, id)
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM direct_messages WHERE recipient_id = ?") {
+		recipientID, _ := argInt(vals, isNull, 0)
+		var n int64
+		for id, d := range m.dms {
+			if d.recipientID == recipientID {
+				delete(m.dms, id)
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM secrets WHERE owner_id = ?") {
+		ownerID, _ := argInt(vals, isNull, 0)
+		var n int64
+		for name, s := range m.secrets {
+			if s.ownerID == ownerID {
+				delete(m.secrets, name)
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM users WHERE id = ?") {
+		id, _ := argInt(vals, isNull, 0)
+		if u, ok := m.users[id]; ok {
+			delete(m.usersByName, u.name)
+			delete(m.usersByToken, u.token)
+			delete(m.users, id)
+			return m.buildResponse(nil, nil, 1, 0, "")
+		}
+		return m.buildResponse(nil, nil, 0, 0, "")
+	}
+
 	// --- users ---
 	if strings.Contains(sql, "FROM users WHERE name = ?") {
 		if id, ok := m.usersByName[argStr(vals, isNull, 0)]; ok {

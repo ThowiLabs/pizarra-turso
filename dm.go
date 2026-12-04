@@ -225,6 +225,32 @@ func (db *DB) MarkDMRead(ctx context.Context, id, recipientID int64) (DirectMess
 	return db.fillDMNames(ctx, dm)
 }
 
+// DeleteDM borra un DM por id. Solo un participante puede
+// borrarlo (lo comprueba el llamador con el usuario del token;
+// aquí se recibe ya el id del usuario autorizado). Las
+// respuestas a ese DM se quedan, con reply_to anulado (NULL).
+// Devuelve found=false si no existe.
+func (db *DB) DeleteDM(ctx context.Context, id, userID int64) (bool, error) {
+	dm, found, err := db.GetDM(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+	if dm.SenderID != userID && dm.RecipientID != userID {
+		return false, errors.New("solo un participante puede borrar el mensaje directo")
+	}
+	if _, err := db.client.Execute(ctx, "UPDATE direct_messages SET reply_to = NULL WHERE reply_to = ?", id); err != nil {
+		return false, err
+	}
+	res, err := db.client.Execute(ctx, "DELETE FROM direct_messages WHERE id = ?", id)
+	if err != nil {
+		return false, err
+	}
+	return res.Affected > 0, nil
+}
+
 func (db *DB) fillDMNames(ctx context.Context, dm DirectMessage) (DirectMessage, error) {
 	if s, found, err := db.FindUserByID(ctx, dm.SenderID); err != nil {
 		return DirectMessage{}, err
