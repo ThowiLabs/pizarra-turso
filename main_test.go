@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
-	"path/filepath"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -68,95 +71,122 @@ func TestGenerateToken_UnicosYHex(t *testing.T) {
 	}
 }
 
-func TestResolveConfig_LocalPorDefecto(t *testing.T) {
-	t.Setenv("TURSO_DATABASE_URL", "")
-	t.Setenv("TURSO_AUTH_TOKEN", "")
+// resetLDFlags deja los valores embebidos vacíos durante el test.
+func resetLDFlags(t *testing.T) {
+	t.Helper()
 	oldURL, oldToken := tursoURL, tursoToken
 	tursoURL, tursoToken = "", ""
-	defer func() { tursoURL, tursoToken = oldURL, oldToken }()
+	t.Cleanup(func() { tursoURL, tursoToken = oldURL, oldToken })
+}
 
-	cfg, err := ResolveConfig()
+func TestResolveConfig_PrecedenciaFlagEnvLdflagsLocal(t *testing.T) {
+	resetLDFlags(t)
+	t.Setenv("TURSO_DATABASE_URL", "libsql://desde-env.turso.io")
+	t.Setenv("TURSO_AUTH_TOKEN", "token-env")
+
+	// Flag gana a env.
+	cfg, err := ResolveConfig("libsql://desde-flag.turso.io", "token-flag")
 	if err != nil {
 		t.Fatalf("ResolveConfig: %v", err)
 	}
-	if cfg.URL != "file:./pizarra.db" || cfg.Token != "" || cfg.IsRemote() {
-		t.Errorf("config local inesperada: %+v", cfg)
+	if cfg.URL != "libsql://desde-flag.turso.io" || cfg.Token != "token-flag" {
+		t.Errorf("flag debe ganar: %+v", cfg)
+	}
+	// Env gana a ldflags.
+	cfg, err = ResolveConfig("", "")
+	if err != nil {
+		t.Fatalf("ResolveConfig: %v", err)
+	}
+	if cfg.URL != "libsql://desde-env.turso.io" || cfg.Token != "token-env" {
+		t.Errorf("env debe ganar a ldflags: %+v", cfg)
+	}
+	// ldflags cuando no hay flag ni env.
+	t.Setenv("TURSO_DATABASE_URL", "")
+	t.Setenv("TURSO_AUTH_TOKEN", "")
+	tursoURL, tursoToken = "libsql://desde-ldflags.turso.io", "token-ldflags"
+	cfg, err = ResolveConfig("", "")
+	if err != nil {
+		t.Fatalf("ResolveConfig: %v", err)
+	}
+	if cfg.URL != "libsql://desde-ldflags.turso.io" || cfg.Token != "token-ldflags" {
+		t.Errorf("ldflags debe usarse: %+v", cfg)
+	}
+	// Sin nada: archivo local.
+	tursoURL, tursoToken = "", ""
+	cfg, err = ResolveConfig("", "")
+	if err != nil {
+		t.Fatalf("ResolveConfig: %v", err)
+	}
+	if cfg.URL != "file:./pizarra.db" || cfg.IsRemote() {
+		t.Errorf("sin nada debe caer a local: %+v", cfg)
 	}
 }
 
 func TestResolveConfig_RemotaSinTokenEsError(t *testing.T) {
+	resetLDFlags(t)
 	t.Setenv("TURSO_DATABASE_URL", "libsql://ejemplo.turso.io")
 	t.Setenv("TURSO_AUTH_TOKEN", "")
-	oldURL, oldToken := tursoURL, tursoToken
-	tursoURL, tursoToken = "", ""
-	defer func() { tursoURL, tursoToken = oldURL, oldToken }()
-
-	if _, err := ResolveConfig(); err == nil {
+	if _, err := ResolveConfig("", ""); err == nil {
 		t.Error("URL remota sin token debe ser error, no fallback silencioso a local")
 	}
 }
 
-func TestBuildDSN_LocalSinCambios(t *testing.T) {
-	dsn, err := buildDSN(Config{URL: "file:./pizarra.db"})
-	if err != nil || dsn != "file:./pizarra.db" {
-		t.Errorf("DSN local inesperado: %q, err %v", dsn, err)
+// mockTurso responde OK a cualquier execute. Para SELECT de tableros
+// devuelve una fila, para el resto cero filas.
+func mockTurso(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Requests []struct {
+				Stmt *struct {
+					SQL string `json:"sql"`
+				} `json:"stmt"`
+			} `json:"requests"`
+		}
+		_ = json.Unmarshal(body, &req)
+		rows := `[]`
+		cols := `[]`
+		if len(req.Requests) > 0 && req.Requests[0].Stmt != nil &&
+			strings.Contains(req.Requests[0].Stmt.SQL, "FROM boards") {
+			cols = `[{"name":"id"},{"name":"name"},{"name":"created_at"}]`
+			rows = `[[{"type":"integer","value":"1"},{"type":"text","value":"general"},{"type":"text","value":"2026-12-04 00:00:00"}]]`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"type":"ok","response":{"type":"execute","result":{"cols":` + cols +
+			`,"rows":` + rows + `,"affected_row_count":0,"last_insert_rowid":0}}},{"type":"ok","response":{"type":"close"}}]}`))
+	}))
+}
+
+func TestOpenDB_LocalEsError(t *testing.T) {
+	if _, err := OpenDB(context.Background(), Config{URL: "file:./pizarra.db"}); err == nil {
+		t.Error("modo local debe ser error en el build estático")
 	}
 }
 
-// Test de integración local: abre una base libSQL en archivo temporal,
-// aplica el esquema y comprueba el ciclo usuario -> tablero -> nota ->
-// mensaje, más la unicidad de nombres de usuario.
-func TestOpenLocalDB_EsquemaYRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	cfg := Config{URL: "file:" + filepath.Join(dir, "test.db")}
-	db, err := OpenDB(context.Background(), cfg)
+func TestOpenDB_AplicaEsquemaYBoardList(t *testing.T) {
+	srv := mockTurso(t)
+	defer srv.Close()
+	db, err := OpenDB(context.Background(), Config{URL: srv.URL, Token: "token-de-prueba"})
 	if err != nil {
 		t.Fatalf("OpenDB: %v", err)
 	}
-	defer db.Close()
-	ctx := context.Background()
-
-	if _, err := db.ExecContext(ctx,
-		"INSERT INTO users (name, password_hash, token) VALUES (?, ?, ?)",
-		"muse", "hash-de-prueba", "token-de-prueba"); err != nil {
-		t.Fatalf("insert usuario: %v", err)
-	}
-	if _, err := db.ExecContext(ctx,
-		"INSERT INTO users (name, password_hash, token) VALUES (?, ?, ?)",
-		"muse", "otro-hash", "otro-token"); err == nil {
-		t.Error("nombre de usuario duplicado debe violar UNIQUE")
-	}
-	if _, err := db.ExecContext(ctx,
-		"INSERT INTO boards (name) VALUES (?)", "general"); err != nil {
-		t.Fatalf("insert tablero: %v", err)
-	}
-	res, err := db.ExecContext(ctx,
-		"INSERT INTO notes (board_id, title, body, author) VALUES (1, ?, ?, ?)",
-		"Primera nota", "cuerpo", "muse")
+	boards, err := db.ListBoards(context.Background())
 	if err != nil {
-		t.Fatalf("insert nota: %v", err)
+		t.Fatalf("ListBoards: %v", err)
 	}
-	noteID, err := res.LastInsertId()
-	if err != nil {
-		t.Fatalf("LastInsertId nota: %v", err)
+	if len(boards) != 1 || boards[0].Name != "general" || boards[0].ID != 1 {
+		t.Errorf("tableros inesperados: %+v", boards)
 	}
-	if _, err := db.ExecContext(ctx,
-		`INSERT INTO messages (board_id, author, body, note_id, note_board)
-		 VALUES (1, ?, ?, ?, ?)`, "muse", "hola", noteID, "general"); err != nil {
-		t.Fatalf("insert mensaje: %v", err)
-	}
+}
 
-	var counts [3]int
-	for i, q := range []string{
-		"SELECT COUNT(*) FROM users",
-		"SELECT COUNT(*) FROM notes",
-		"SELECT COUNT(*) FROM messages",
-	} {
-		if err := db.QueryRowContext(ctx, q).Scan(&counts[i]); err != nil {
-			t.Fatalf("conteo %d: %v", i, err)
-		}
+func TestRun_BoardListContraMock(t *testing.T) {
+	srv := mockTurso(t)
+	defer srv.Close()
+	if err := run(context.Background(), []string{"--url", srv.URL, "--token", "token-de-prueba", "board", "list"}); err != nil {
+		t.Errorf("run board list: %v", err)
 	}
-	if counts != [3]int{1, 1, 1} {
-		t.Errorf("conteos inesperados: %v", counts)
+	if err := run(context.Background(), []string{"--help"}); err != nil {
+		t.Errorf("run --help: %v", err)
 	}
 }

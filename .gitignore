@@ -1,4 +1,5 @@
 /pizarra
-/pizarra.db
+/pizarra-turso
+/bin/
 /.env
 *.db

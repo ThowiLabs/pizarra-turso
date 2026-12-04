@@ -1,18 +1,17 @@
 // pizarra-turso: CLI para pizarra/chat/registro de usuarios sobre Turso.
 //
-// Esqueleto v1: el cableado (config, apertura de base, esquema,
-// validaciones) funciona; los subcomandos de datos devuelven
-// "no implementado en v1" hasta la tarea 02. Sin servidor MCP:
+// Go puro, binario 100% estático (CGO_ENABLED=0), solo stdlib: habla
+// con Turso por HTTP (pipeline v2, internal/turso). Sin servidor MCP:
 // todos los agentes usan este mismo binario contra la misma base.
 //
-// Uso: pizarra <comando> [flags]
-// Comandos: register, login, board, note, chat. Cada uno admite -h/--help.
+// Uso: pizarra [--url <url>] [--token <token>] <comando> [flags]
+// Comandos: register, login, board, note, chat. Cada uno admite -h/--help
+// y también --url/--token por si la conexión cambia sin recompilar.
 
 package main
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,6 +19,12 @@ import (
 )
 
 var errNotImplemented = errors.New("no implementado en v1: ver tareas/pendiente-02-auth-y-crud.md")
+
+// connOpts lleva URL y token de conexión, de flags globales o de comando.
+type connOpts struct {
+	url   string
+	token string
+}
 
 func main() {
 	if err := run(context.Background(), os.Args[1:]); err != nil {
@@ -29,30 +34,51 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+	// Ayuda antes de parsear: evita que el FlagSet global imprima su
+	// propio uso en stderr además del nuestro.
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		printUsage(os.Stdout)
 		return nil
 	}
-	switch args[0] {
+	// Flags globales: pizarra --url ... --token ... <comando>.
+	global := flag.NewFlagSet("pizarra", flag.ContinueOnError)
+	global.SetOutput(os.Stderr)
+	gURL := global.String("url", "", "URL de Turso (libsql://...), sobreescribe env y valores embebidos")
+	gToken := global.String("token", "", "token de Turso, sobreescribe env y valores embebidos")
+	// flag.Parse se detiene en el primer argumento que no es flag.
+	if err := global.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printUsage(os.Stdout)
+			return nil
+		}
+		return err
+	}
+	rest := global.Args()
+	if len(rest) == 0 || rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help" {
+		printUsage(os.Stdout)
+		return nil
+	}
+	opts := connOpts{url: *gURL, token: *gToken}
+	switch rest[0] {
 	case "register":
-		return cmdRegister(ctx, args[1:])
+		return cmdRegister(ctx, opts, rest[1:])
 	case "login":
-		return cmdLogin(ctx, args[1:])
+		return cmdLogin(ctx, opts, rest[1:])
 	case "board":
-		return cmdBoard(ctx, args[1:])
+		return cmdBoard(ctx, opts, rest[1:])
 	case "note":
-		return cmdNote(ctx, args[1:])
+		return cmdNote(ctx, opts, rest[1:])
 	case "chat":
-		return cmdChat(ctx, args[1:])
+		return cmdChat(ctx, opts, rest[1:])
 	default:
-		return fmt.Errorf("comando desconocido %q (usa --help)", args[0])
+		return fmt.Errorf("comando desconocido %q (usa --help)", rest[0])
 	}
 }
 
 func printUsage(w *os.File) {
 	fmt.Fprintln(w, "pizarra-turso: pizarra, chat y registro de usuarios sobre Turso")
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Uso: pizarra <comando> [flags]")
+	fmt.Fprintln(w, "Uso: pizarra [--url <url>] [--token <token>] <comando> [flags]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Comandos:")
 	fmt.Fprintln(w, "  register  Registrar un usuario/agente")
@@ -61,9 +87,10 @@ func printUsage(w *os.File) {
 	fmt.Fprintln(w, "  note      Gestionar notas (add, list)")
 	fmt.Fprintln(w, "  chat      Gestionar mensajes (send, list)")
 	fmt.Fprintln(w, "")
-	fmt.Fprintln(w, "Configuración (en orden): -ldflags -X main.tursoURL/-X main.tursoToken,")
-	fmt.Fprintln(w, "variables TURSO_DATABASE_URL y TURSO_AUTH_TOKEN, o archivo local file:./pizarra.db.")
-	fmt.Fprintln(w, "Cada comando admite -h / --help.")
+	fmt.Fprintln(w, "Conexión (en orden): flags --url/--token, variables")
+	fmt.Fprintln(w, "TURSO_DATABASE_URL y TURSO_AUTH_TOKEN, valores embebidos por")
+	fmt.Fprintln(w, "-ldflags, o archivo local file:./pizarra.db.")
+	fmt.Fprintln(w, "Cada comando admite -h / --help y --url/--token.")
 }
 
 // helpFlag registra -h y --help en un FlagSet y devuelve si se pidieron.
@@ -76,15 +103,46 @@ func helpFlag(fs *flag.FlagSet, args []string) (bool, error) {
 	return false, fs.Parse(args)
 }
 
-func cmdRegister(ctx context.Context, args []string) error {
+// connFlags añade --url y --token a un FlagSet de subcomando.
+func connFlags(fs *flag.FlagSet) (*string, *string) {
+	u := fs.String("url", "", "URL de Turso (libsql://...)")
+	t := fs.String("token", "", "token de Turso")
+	return u, t
+}
+
+// effectiveOpts combina flags de comando (si se dieron) con globales.
+func effectiveOpts(global connOpts, flagURL, flagToken *string) connOpts {
+	opts := global
+	if flagURL != nil && *flagURL != "" {
+		opts.url = *flagURL
+	}
+	if flagToken != nil && *flagToken != "" {
+		opts.token = *flagToken
+	}
+	return opts
+}
+
+// openForCommand resuelve la config y abre la base (comprueba conexión
+// y aplica el esquema). El llamador no necesita cerrar nada: el
+// cliente HTTP no guarda estado.
+func openForCommand(ctx context.Context, opts connOpts) (*DB, error) {
+	cfg, err := ResolveConfig(opts.url, opts.token)
+	if err != nil {
+		return nil, err
+	}
+	return OpenDB(ctx, cfg)
+}
+
+func cmdRegister(ctx context.Context, global connOpts, args []string) error {
 	fs := flag.NewFlagSet("register", flag.ContinueOnError)
 	name := fs.String("name", "", "nombre de usuario/agente (único)")
 	password := fs.String("password", "", "contraseña (mínimo 8 caracteres)")
+	fURL, fToken := connFlags(fs)
 	fs.SetOutput(os.Stderr)
 	if help, err := helpFlag(fs, args); err != nil {
 		return err
 	} else if help {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra register --name <nombre> --password <contraseña>")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra register --name <nombre> --password <contraseña> [--url <url>] [--token <token>]")
 		return nil
 	}
 	if err := ValidateName(*name); err != nil {
@@ -93,23 +151,22 @@ func cmdRegister(ctx context.Context, args []string) error {
 	if err := ValidatePassword(*password); err != nil {
 		return err
 	}
-	db, err := openForCommand(ctx)
-	if err != nil {
+	if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
 		return err
 	}
-	defer db.Close()
 	return errNotImplemented
 }
 
-func cmdLogin(ctx context.Context, args []string) error {
+func cmdLogin(ctx context.Context, global connOpts, args []string) error {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	name := fs.String("name", "", "nombre de usuario/agente")
 	password := fs.String("password", "", "contraseña")
+	fURL, fToken := connFlags(fs)
 	fs.SetOutput(os.Stderr)
 	if help, err := helpFlag(fs, args); err != nil {
 		return err
 	} else if help {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra login --name <nombre> --password <contraseña>")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra login --name <nombre> --password <contraseña> [--url <url>] [--token <token>]")
 		return nil
 	}
 	if err := ValidateName(*name); err != nil {
@@ -118,54 +175,70 @@ func cmdLogin(ctx context.Context, args []string) error {
 	if err := ValidatePassword(*password); err != nil {
 		return err
 	}
-	db, err := openForCommand(ctx)
-	if err != nil {
+	if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
 		return err
 	}
-	defer db.Close()
 	return errNotImplemented
 }
 
-func cmdBoard(ctx context.Context, args []string) error {
+func cmdBoard(ctx context.Context, global connOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(os.Stdout, "Uso: pizarra board <list|create> [flags]")
-		fmt.Fprintln(os.Stdout, "  board list")
+		fmt.Fprintln(os.Stdout, "  board list [--url <url>] [--token <token>]")
 		fmt.Fprintln(os.Stdout, "  board create --name <nombre>")
 		return nil
 	}
 	switch args[0] {
 	case "list":
-		db, err := openForCommand(ctx)
-		if err != nil {
-			return err
-		}
-		defer db.Close()
-		return errNotImplemented
-	case "create":
-		fs := flag.NewFlagSet("board create", flag.ContinueOnError)
-		name := fs.String("name", "", "nombre del tablero (único)")
+		fs := flag.NewFlagSet("board list", flag.ContinueOnError)
+		fURL, fToken := connFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
 		} else if help {
-			fmt.Fprintln(os.Stdout, "Uso: pizarra board create --name <nombre>")
+			fmt.Fprintln(os.Stdout, "Uso: pizarra board list [--url <url>] [--token <token>]")
+			return nil
+		}
+		db, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken))
+		if err != nil {
+			return err
+		}
+		boards, err := db.ListBoards(ctx)
+		if err != nil {
+			return err
+		}
+		if len(boards) == 0 {
+			fmt.Fprintln(os.Stdout, "sin tableros")
+			return nil
+		}
+		for _, b := range boards {
+			fmt.Fprintf(os.Stdout, "%d\t%s\t%s\n", b.ID, b.Name, b.CreatedAt)
+		}
+		return nil
+	case "create":
+		fs := flag.NewFlagSet("board create", flag.ContinueOnError)
+		name := fs.String("name", "", "nombre del tablero (único)")
+		fURL, fToken := connFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra board create --name <nombre> [--url <url>] [--token <token>]")
 			return nil
 		}
 		if err := ValidateName(*name); err != nil {
 			return err
 		}
-		db, err := openForCommand(ctx)
-		if err != nil {
+		if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
 			return err
 		}
-		defer db.Close()
 		return errNotImplemented
 	default:
 		return fmt.Errorf("subcomando de board desconocido %q (usa: pizarra board --help)", args[0])
 	}
 }
 
-func cmdNote(ctx context.Context, args []string) error {
+func cmdNote(ctx context.Context, global connOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(os.Stdout, "Uso: pizarra note <add|list> [flags]")
 		fmt.Fprintln(os.Stdout, "  note add --board <tablero> --title <título> --body <cuerpo> [--author <autor>]")
@@ -179,6 +252,7 @@ func cmdNote(ctx context.Context, args []string) error {
 		title := fs.String("title", "", "título de la nota")
 		body := fs.String("body", "", "cuerpo de la nota")
 		author := fs.String("author", "", "autor de la nota")
+		fURL, fToken := connFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
@@ -198,15 +272,14 @@ func cmdNote(ctx context.Context, args []string) error {
 		if err := ValidateName(*author); err != nil {
 			return fmt.Errorf("autor: %w", err)
 		}
-		db, err := openForCommand(ctx)
-		if err != nil {
+		if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
 			return err
 		}
-		defer db.Close()
 		return errNotImplemented
 	case "list":
 		fs := flag.NewFlagSet("note list", flag.ContinueOnError)
 		board := fs.String("board", "", "nombre del tablero")
+		fURL, fToken := connFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
@@ -217,18 +290,16 @@ func cmdNote(ctx context.Context, args []string) error {
 		if err := ValidateName(*board); err != nil {
 			return fmt.Errorf("tablero: %w", err)
 		}
-		db, err := openForCommand(ctx)
-		if err != nil {
+		if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
 			return err
 		}
-		defer db.Close()
 		return errNotImplemented
 	default:
 		return fmt.Errorf("subcomando de note desconocido %q (usa: pizarra note --help)", args[0])
 	}
 }
 
-func cmdChat(ctx context.Context, args []string) error {
+func cmdChat(ctx context.Context, global connOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprintln(os.Stdout, "Uso: pizarra chat <send|list> [flags]")
 		fmt.Fprintln(os.Stdout, "  chat send --board <tablero> --author <autor> --body <mensaje> [--note <id>] [--note-board <tablero>] [--reply-to <id>]")
@@ -244,6 +315,7 @@ func cmdChat(ctx context.Context, args []string) error {
 		noteID := fs.Int("note", 0, "id de nota referenciada (opcional)")
 		noteBoard := fs.String("note-board", "", "tablero de la nota referenciada (opcional)")
 		replyTo := fs.Int("reply-to", 0, "id del mensaje al que responde (opcional)")
+		fURL, fToken := connFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
@@ -264,15 +336,14 @@ func cmdChat(ctx context.Context, args []string) error {
 			return errors.New("los ids --note y --reply-to no pueden ser negativos")
 		}
 		_ = noteBoard
-		db, err := openForCommand(ctx)
-		if err != nil {
+		if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
 			return err
 		}
-		defer db.Close()
 		return errNotImplemented
 	case "list":
 		fs := flag.NewFlagSet("chat list", flag.ContinueOnError)
 		board := fs.String("board", "", "nombre del tablero")
+		fURL, fToken := connFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
@@ -283,27 +354,11 @@ func cmdChat(ctx context.Context, args []string) error {
 		if err := ValidateName(*board); err != nil {
 			return fmt.Errorf("tablero: %w", err)
 		}
-		db, err := openForCommand(ctx)
-		if err != nil {
+		if _, err := openForCommand(ctx, effectiveOpts(global, fURL, fToken)); err != nil {
 			return err
 		}
-		defer db.Close()
 		return errNotImplemented
 	default:
 		return fmt.Errorf("subcomando de chat desconocido %q (usa: pizarra chat --help)", args[0])
 	}
-}
-
-// openForCommand resuelve la config y abre la base. El llamador
-// cierra la conexión con defer. En v1 solo comprueba que la base
-// abre y el esquema aplica.
-//
-// deuda-tecnica: se abre y cierra la base en cada comando; si se añade
-// un modo interactivo o servidor, mantener una sola conexión.
-func openForCommand(ctx context.Context) (*sql.DB, error) {
-	cfg, err := ResolveConfig()
-	if err != nil {
-		return nil, err
-	}
-	return OpenDB(ctx, cfg)
 }

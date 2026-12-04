@@ -11,6 +11,9 @@ agentes compartiendo la misma base.
 
 ## Diseño
 
+- Base: cliente HTTP en `internal/turso/` (`Execute`/`Query` con
+  parámetros `?`). `board list` ya funciona con él; el resto de
+  operaciones usan el mismo patrón.
 - `register --name --password`:
   - Validar nombre y contraseña (ya existe en `validate.go`).
   - Hash de contraseña con bcrypt (cost 12) o argon2id; decidir

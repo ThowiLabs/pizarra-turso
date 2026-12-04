@@ -1,49 +1,53 @@
-// Apertura de la base y aplicación del esquema. Una sola dependencia:
-// el driver oficial go-libsql (ver contexto/001-inicio.md). Sin
-// stdlib para hablar con Turso remoto.
+// Apertura de la base y aplicación del esquema, sobre el cliente
+// HTTP de internal/turso. Sin driver SQL: cada sentencia es una
+// llamada POST a /v2/pipeline.
 
 package main
 
 import (
 	"context"
-	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	_ "github.com/tursodatabase/go-libsql"
+	"pizarra-turso/internal/turso"
 )
 
 //go:embed schema.sql
 var schemaSQL string
 
-// OpenDB abre la base según la config, activa claves foráneas y aplica
-// schema.sql. El esquema es idempotente (IF NOT EXISTS), así que se
-// puede ejecutar en cada arranque.
-func OpenDB(ctx context.Context, cfg Config) (*sql.DB, error) {
-	dsn, err := buildDSN(cfg)
+// DB es la conexión lógica a Turso (cliente HTTP sin estado).
+type DB struct {
+	client *turso.Client
+}
+
+// OpenDB crea el cliente, comprueba la conexión con SELECT 1 y aplica
+// schema.sql sentencia por sentencia. El esquema es idempotente
+// (IF NOT EXISTS).
+func OpenDB(ctx context.Context, cfg Config) (*DB, error) {
+	if !cfg.IsRemote() {
+		return nil, errors.New("modo local no soportado en este build estático: configura TURSO_DATABASE_URL con una base Turso")
+	}
+	client, err := turso.New(cfg.URL, cfg.Token)
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("libsql", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("abriendo base de datos: %w", err)
-	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	db.SetConnMaxLifetime(time.Hour)
-
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-
-	if _, err := db.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("activando claves foráneas: %w", err)
+	if _, err := client.Execute(ctx, "SELECT 1"); err != nil {
+		return nil, fmt.Errorf("comprobando conexión: %w", err)
 	}
-	// El driver ejecuta una sola sentencia por Exec: se aplica el
-	// esquema sentencia por sentencia, quitando antes las líneas
-	// de comentario (la primera sentencia lleva el encabezado).
+	if err := ApplySchema(ctx, client); err != nil {
+		return nil, err
+	}
+	return &DB{client: client}, nil
+}
+
+// ApplySchema ejecuta cada sentencia de schema.sql. Separa por ";"
+// tras quitar las líneas de comentario del encabezado.
+func ApplySchema(ctx context.Context, client *turso.Client) error {
 	var cleaned strings.Builder
 	for _, line := range strings.Split(schemaSQL, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "--") {
@@ -57,14 +61,43 @@ func OpenDB(ctx context.Context, cfg Config) (*sql.DB, error) {
 		if stmt == "" {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("aplicando esquema: %w", err)
+		if _, err := client.Execute(ctx, stmt); err != nil {
+			return fmt.Errorf("aplicando esquema (%s): %w", truncateStmt(stmt), err)
 		}
 	}
-	if err := db.PingContext(ctx); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("comprobando conexión: %w", err)
+	return nil
+}
+
+func truncateStmt(s string) string {
+	if len(s) > 60 {
+		return s[:60] + "…"
 	}
-	return db, nil
+	return s
+}
+
+// ListBoards devuelve los tableros ordenados por id.
+func (db *DB) ListBoards(ctx context.Context) ([]Board, error) {
+	res, err := db.client.Query(ctx, "SELECT id, name, created_at FROM boards ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	boards := make([]Board, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		if len(row) < 3 {
+			continue
+		}
+		id, err := row[0].Int64()
+		if err != nil {
+			return nil, fmt.Errorf("leyendo id de tablero: %w", err)
+		}
+		boards = append(boards, Board{ID: id, Name: row[1].String(), CreatedAt: row[2].String()})
+	}
+	return boards, nil
+}
+
+// Board es un tablero.
+type Board struct {
+	ID        int64
+	Name      string
+	CreatedAt string
 }
