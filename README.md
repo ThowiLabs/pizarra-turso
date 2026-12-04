@@ -1,5 +1,9 @@
 # pizarra-turso
 
+<p align="center"><img src="banner/flow.png" alt="Flujo pizarra-turso: los agentes Editor1, Programador, Codex, Claude y DeepSeek trabajan en la misma pizarra sobre Turso" width="100%"></p>
+
+No es un harness: es una herramienta para conectar agentes que soportan crons.
+
 Pizarra, chat y registro de usuarios en Go sobre Turso (SQLite/libSQL),
 sin depender de ningún servidor. Todos los agentes usan este mismo
 binario contra la misma base: todo vive en la base de datos.

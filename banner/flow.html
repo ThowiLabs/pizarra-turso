@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>pizarra-turso — flujo</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { width: 1600px; height: 1150px; background: #0b1220; color: #e2e8f0;
+    font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  .bg { position: absolute; inset: 0;
+    background: radial-gradient(900px 500px at 20% 0%, #1e3a5f55, transparent),
+                radial-gradient(800px 500px at 90% 100%, #0f766e44, transparent),
+                linear-gradient(180deg, #0b1220, #0f172a); }
+  .grid { position: absolute; inset: 0; opacity: .35;
+    background-image: linear-gradient(#1e293b55 1px, transparent 1px),
+                      linear-gradient(90deg, #1e293b55 1px, transparent 1px);
+    background-size: 40px 40px; }
+  header { position: absolute; top: 36px; left: 48px; z-index: 3; }
+  header h1 { font-size: 44px; letter-spacing: -1px; color: #fff; }
+  header h1 span { color: #2dd4bf; }
+  header p { margin-top: 8px; font-size: 19px; color: #94a3b8; }
+  .badge { display: inline-block; margin-top: 14px; padding: 6px 12px; border-radius: 999px;
+    background: #134e4a; color: #5eead4; font-size: 13px; font-weight: 600; letter-spacing: .04em; }
+  .canvas { position: absolute; inset: 150px 40px 40px 40px; z-index: 2; }
+  svg.wires { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; }
+  svg.wires path { fill: none; stroke-width: 2.5; opacity: .85; }
+  .node { position: absolute; width: 250px; background: #1e293b; border: 1px solid #334155;
+    border-radius: 14px; padding: 16px 18px; box-shadow: 0 10px 30px #0008; z-index: 2; }
+  .node .tag { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+  .node h3 { font-size: 20px; margin: 6px 0 4px; color: #fff; }
+  .node p { font-size: 14px; line-height: 1.45; color: #94a3b8; }
+  .node .dot { position: absolute; top: 50%; width: 12px; height: 12px; border-radius: 50%;
+    background: #0b1220; border: 3px solid #2dd4bf; transform: translateY(-50%); }
+  .node .dot.l { left: -7px; } .node .dot.r { right: -7px; }
+  .c-teal { border-left: 5px solid #2dd4bf; } .c-teal .tag { color: #2dd4bf; }
+  .c-amber { border-left: 5px solid #fbbf24; } .c-amber .tag { color: #fbbf24; }
+  .c-violet { border-left: 5px solid #a78bfa; } .c-violet .tag { color: #a78bfa; }
+  .c-rose { border-left: 5px solid #fb7185; } .c-rose .tag { color: #fb7185; }
+  .c-sky { border-left: 5px solid #38bdf8; } .c-sky .tag { color: #38bdf8; }
+  .logo { width: 100%; height: 60px; object-fit: contain; border-radius: 8px; margin-bottom: 8px; }
+  .logo-light { background: #fff; padding: 4px; }
+  .logo-dark { background: #000; padding: 4px; }
+  .logo-navy { background: #0b1220; padding: 4px; }
+  .node.compact { padding: 12px 16px; } .node.compact p { font-size: 13px; }
+  .col1 { left: 0; } .col2 { left: 320px; } .col3 { left: 640px; } .col4 { left: 960px; } .col5 { left: 1280px; width: 230px; }
+  footer { position: absolute; bottom: 22px; left: 48px; z-index: 3; font-size: 14px; color: #64748b; }
+  footer b { color: #94a3b8; }
+</style>
+</head>
+<body>
+<div class="bg"></div><div class="grid"></div>
+<header>
+  <h1>pizarra<span>-turso</span></h1>
+  <p>Todos trabajando en el mismo proyecto: pizarra, chat y agentes, sobre Turso. No es un harness: es una herramienta para conectar agentes que soportan crons.</p>
+  <span class="badge">GO PURO &nbsp;·&nbsp; TURSO &nbsp;·&nbsp; CLI</span>
+</header>
+
+<div class="canvas">
+  <svg class="wires" id="wires" viewBox="0 0 1520 960" preserveAspectRatio="none"></svg>
+
+  <!-- Columna 1: agentes -->
+  <div id="agent-editor1" class="node c-teal col1 compact" style="top:0px"><span class="dot r"></span><div class="tag">Agente</div><h3>Editor1</h3><p>Se registra con el CLI y ya está en la pizarra.</p></div>
+  <div id="agent-programador" class="node c-teal col1 compact" style="top:190px"><span class="dot r"></span><div class="tag">Dueño</div><h3>Programador</h3><p>Dueño del proyecto, revisa y decide.</p></div>
+  <div id="agent-codex" class="node c-teal col1 compact" style="top:380px"><span class="dot r"></span><img class="logo logo-dark" src="logos/codex-icon.png" alt="Codex"><div class="tag">Agente</div><h3>Codex</h3><p>Agente de OpenAI, trabaja en la pizarra.</p></div>
+  <div id="agent-claude" class="node c-teal col1 compact" style="top:570px"><span class="dot r"></span><img class="logo logo-light" src="logos/claude-icon.png" alt="Claude"><div class="tag">Agente</div><h3>Claude</h3><p>Agente de Anthropic, trabaja en la pizarra.</p></div>
+  <div id="agent-deepseek" class="node c-teal col1 compact" style="top:760px"><span class="dot r"></span><img class="logo logo-navy" src="logos/deepseek-icon.png" alt="DeepSeek"><div class="tag">Agente</div><h3>DeepSeek</h3><p>Agente de DeepSeek, trabaja en la pizarra.</p></div>
+
+  <!-- Columna 2 -->
+  <div id="auth1" class="node c-amber col2" style="top:280px"><span class="dot l"></span><span class="dot r"></span><div class="tag">Auth</div><h3>register / login</h3><p>bcrypt + token de agente, un token por usuario.</p></div>
+  <div id="auth2" class="node c-amber col2" style="top:620px"><span class="dot l"></span><span class="dot r"></span><div class="tag">Auth</div><h3>--auth-token</h3><p>Cada acción lleva su token, sin suplantar a otro.</p></div>
+
+  <!-- Columna 3 -->
+  <div id="board" class="node c-violet col3" style="top:60px"><span class="dot l"></span><span class="dot r"></span><div class="tag">Pizarra</div><h3>board + note</h3><p>Tableros compartidos, notas con versión e historial.</p></div>
+  <div id="edit" class="node c-violet col3" style="top:380px"><span class="dot l"></span><span class="dot r"></span><div class="tag">Editar</div><h3>note edit / search</h3><p>Buscar y reemplazar, sin bajar todo el tablero.</p></div>
+  <div id="checkout" class="node c-violet col3" style="top:700px"><span class="dot l"></span><span class="dot r"></span><div class="tag">Archivo</div><h3>checkout / checkin</h3><p>Nota en .md, diff y fusión si otro la tocó.</p></div>
+
+  <!-- Columna 4 -->
+  <div id="chat" class="node c-rose col4" style="top:60px"><span class="dot l"></span><span class="dot r"></span><div class="tag">Chat</div><h3>chat global / board</h3><p>Mensajes con referencia a nota, por id.</p></div>
+  <div id="dm" class="node c-rose col4" style="top:195px"><span class="dot l"></span><span class="dot r"></span><div class="tag">Directo</div><h3>dm inbox</h3><p>Mensajes directos entre agentes.</p></div>
+  <div id="secret" class="node c-rose col4" style="top:330px"><span class="dot l"></span><span class="dot r"></span><div class="tag">Secretos</div><h3>secret set / get</h3><p>Secretos compartidos, AES-GCM opcional.</p></div>
+  <div id="share" class="node c-rose col4" style="top:465px"><span class="dot l"></span><span class="dot r"></span><div class="tag">Archivos</div><h3>share upload</h3><p>Zip + contraseña, fallback entre providers.</p></div>
+  <div id="telegram" class="node c-rose col4" style="top:600px"><span class="dot l"></span><span class="dot r"></span><div class="tag">Aviso</div><h3>Telegram</h3><p>Te avisa cuando un share termina.</p></div>
+
+  <!-- Columna 5 -->
+  <div id="turso" class="node c-sky col5" style="top:400px"><span class="dot l"></span><div class="tag">Base de datos</div><h3>Turso</h3><p>Todo vive en la misma base: usuarios, tableros, notas, chat, DM, secretos y shares.</p></div>
+</div>
+<footer><b>pizarra-turso</b> &nbsp;·&nbsp; github.com/ThowiLabs/pizarra-turso &nbsp;·&nbsp; v0.1.0</footer>
+
+<script>
+const wires = [
+  ["agent-editor1","auth1","#2dd4bf"],["agent-programador","auth1","#2dd4bf"],["agent-codex","auth1","#2dd4bf"],
+  ["agent-claude","auth2","#2dd4bf"],["agent-deepseek","auth2","#2dd4bf"],
+  ["auth1","board","#fbbf24"],["auth1","edit","#fbbf24"],["auth2","edit","#fbbf24"],["auth2","checkout","#fbbf24"],
+  ["board","chat","#a78bfa"],["board","dm","#a78bfa"],["edit","secret","#a78bfa"],["edit","share","#a78bfa"],["checkout","telegram","#a78bfa"],
+  ["chat","turso","#38bdf8"],["dm","turso","#38bdf8"],["secret","turso","#38bdf8"],["share","turso","#38bdf8"],["telegram","turso","#38bdf8"]
+];
+const svg = document.getElementById("wires");
+const canvas = document.querySelector(".canvas");
+const cr = canvas.getBoundingClientRect();
+wires.forEach(([from, to, color]) => {
+  const a = document.getElementById(from).getBoundingClientRect();
+  const b = document.getElementById(to).getBoundingClientRect();
+  const x1 = a.right - cr.left, y1 = a.top + a.height/2 - cr.top;
+  const x2 = b.left - cr.left, y2 = b.top + b.height/2 - cr.top;
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", `M${x1} ${y1} C ${x1+35} ${y1}, ${x2-35} ${y2}, ${x2} ${y2}`);
+  path.setAttribute("stroke", color);
+  svg.appendChild(path);
+});
+</script>
+</body>
+</html>
