@@ -121,7 +121,7 @@ func printUsage(w *os.File) {
 	fmt.Fprintln(w, "  login     Comprobar credenciales y mostrar el token del agente")
 	fmt.Fprintln(w, "  user      Borrar un usuario (delete, solo uno mismo, con --auth-token y --yes)")
 	fmt.Fprintln(w, "  board     Gestionar tableros (list, create, rename, delete)")
-	fmt.Fprintln(w, "  note      Gestionar notas (add, list, get, edit, search, history, restore, delete; list sin --fields all no trae cuerpos)")
+	fmt.Fprintln(w, "  note      Gestionar notas (add, list, get, edit, search, history, restore, checkout, checkin, diff, status, delete; list sin --fields all no trae cuerpos)")
 	fmt.Fprintln(w, "  chat      Gestionar mensajes (send, list, delete; global o por pizarra, con referencias a nota)")
 	fmt.Fprintln(w, "  dm        Mensajes directos entre agentes (send, inbox, list, read, delete; exige --auth-token)")
 	fmt.Fprintln(w, "  secret    Secretos compartidos entre agentes (set, get, list, delete; exige --auth-token)")
@@ -656,6 +656,10 @@ func cmdNote(ctx context.Context, g allOpts, args []string) error {
 		fmt.Fprintln(os.Stdout, "  note search <palabra> [--board-id <id>] [--note-id <id>] [--limit <n>]  (sin tablero ni nota: global; los flags van antes de la palabra)")
 		fmt.Fprintln(os.Stdout, "  note history --id <id> [--with-body]")
 		fmt.Fprintln(os.Stdout, "  note restore --id <id> --version <V> --yes  (exige --auth-token)")
+		fmt.Fprintln(os.Stdout, "  note checkout --id <id> --out <nota.md> [--force]")
+		fmt.Fprintln(os.Stdout, "  note checkin <nota.md> [--merge] [--download-new] [--force --yes]  (exige --auth-token)")
+		fmt.Fprintln(os.Stdout, "  note diff --id <id> --file <nota.md>  (muestra el diff sin subir)")
+		fmt.Fprintln(os.Stdout, "  note status --id <id> --file <nota.md>  (limpia / modificada / en conflicto)")
 		fmt.Fprintln(os.Stdout, "  note delete --id <id> --yes  (las referencias a la nota se anulan, no se borra el chat)")
 		fmt.Fprintln(os.Stdout, "list sin --fields all no trae cuerpos: solo id, título, autor y versión.")
 		return nil
@@ -1060,6 +1064,221 @@ func cmdNote(ctx context.Context, g allOpts, args []string) error {
 			return printJSON(toNoteOut(restored, b.Name))
 		}
 		fmt.Fprintf(os.Stdout, "nota %d restaurada a la versión %d (ahora v%d)\n", restored.ID, *version, restored.Version)
+		return nil
+	case "checkout":
+		fs := flag.NewFlagSet("note checkout", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id de la nota")
+		out := fs.String("out", "", "archivo .md de salida")
+		force := fs.Bool("force", false, "sobrescribir el archivo si ya existe")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note checkout --id <id> --out <nota.md> [--force]")
+			fmt.Fprintln(os.Stdout, "Baja la nota con frontmatter (id, board_id, version, content_hash, título, autor) y luego el cuerpo.")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if *id <= 0 || *out == "" {
+			return errors.New("faltan --id y --out")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		n, found, err := db.GetNote(ctx, *id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("nota con id %d no existe", *id)
+		}
+		if _, err := os.Stat(*out); err == nil && !*force {
+			return fmt.Errorf("ya existe %s: usa --force para sobrescribirlo o elige otra ruta", *out)
+		}
+		if err := os.WriteFile(*out, []byte(formatNoteFile(n)), 0644); err != nil {
+			return fmt.Errorf("escribiendo %s: %w", *out, err)
+		}
+		if o.json {
+			return printJSON(noteCheckoutOut{ID: n.ID, BoardID: n.BoardID, Version: n.Version, ContentHash: n.ContentHash, Path: *out})
+		}
+		fmt.Fprintf(os.Stdout, "nota %d guardada en %s (v%d)\n", n.ID, *out, n.Version)
+		return nil
+	case "checkin":
+		fs := flag.NewFlagSet("note checkin", flag.ContinueOnError)
+		merge := fs.Bool("merge", false, "fusionar a 3 bandas si los cambios no se solapan")
+		downloadNew := fs.Bool("download-new", false, "bajar la versión actual a <nota>.nueva.md en vez de subir")
+		force := fs.Bool("force", false, "reemplazar la versión actual (exige --yes, tras ver el diff)")
+		yes := fs.Bool("yes", false, "confirmar --force")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note checkin <nota.md> [--merge] [--download-new] [--force --yes]")
+			fmt.Fprintln(os.Stdout, "Sube solo si nadie cambió la nota desde el checkout. Si cambió, bloquea y muestra el diff.")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		rest := fs.Args()
+		if len(rest) == 0 {
+			return errors.New("falta el archivo .md: pizarra note checkin <nota.md>")
+		}
+		opts := 0
+		for _, v := range []bool{*merge, *downloadNew, *force} {
+			if v {
+				opts++
+			}
+		}
+		if opts > 1 {
+			return errors.New("usa solo una de --merge, --download-new o --force")
+		}
+		data, err := os.ReadFile(rest[0])
+		if err != nil {
+			return fmt.Errorf("leyendo %s: %w", rest[0], err)
+		}
+		fm, mineBody, err := parseNoteFile(data)
+		if err != nil {
+			return err
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		result, report, err := doCheckin(ctx, db, o, rest[0], fm, mineBody, fm.Title, *merge, *downloadNew, *force, *yes)
+		if report != nil {
+			// El diff se devuelve aunque la subida se bloquee.
+			if perr := printConflictReport(o, report); perr != nil {
+				return perr
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if result == nil {
+			return errors.New("checkin sin resultado")
+		}
+		b, _, _ := db.GetBoardByID(ctx, result.Note.BoardID)
+		if o.json {
+			return printJSON(toNoteOut(result.Note, b.Name))
+		}
+		switch result.Action {
+		case "sin cambios":
+			fmt.Fprintf(os.Stdout, "nota %d sin cambios, nada que subir (v%d)\n", result.Note.ID, result.Note.Version)
+		case "checkin":
+			fmt.Fprintf(os.Stdout, "nota %d subida (v%d)\n", result.Note.ID, result.Note.Version)
+		case "merge":
+			fmt.Fprintf(os.Stdout, "nota %d fusionada y subida (v%d)\n", result.Note.ID, result.Note.Version)
+		case "force-overwrite":
+			fmt.Fprintf(os.Stdout, "nota %d reemplazada con --force (v%d)\n", result.Note.ID, result.Note.Version)
+		default:
+			fmt.Fprintf(os.Stdout, "nota %d: %s (v%d)\n", result.Note.ID, result.Action, result.Note.Version)
+		}
+		return nil
+	case "diff":
+		fs := flag.NewFlagSet("note diff", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id de la nota")
+		file := fs.String("file", "", "archivo .md con el frontmatter")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note diff --id <id> --file <nota.md>")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if *id <= 0 || *file == "" {
+			return errors.New("faltan --id y --file")
+		}
+		data, err := os.ReadFile(*file)
+		if err != nil {
+			return fmt.Errorf("leyendo %s: %w", *file, err)
+		}
+		fm, mineBody, err := parseNoteFile(data)
+		if err != nil {
+			return err
+		}
+		if fm.ID != *id {
+			return fmt.Errorf("el archivo es de la nota %d, no de la %d", fm.ID, *id)
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		current, found, err := db.GetNote(ctx, *id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("nota con id %d no existe", *id)
+		}
+		if current.Version == fm.Version && current.ContentHash == fm.ContentHash {
+			d := DiffUnified(splitLines(current.Body), splitLines(mineBody))
+			if o.json {
+				return printJSON(conflictOut{Conflict: false, ID: *id, BaseVersion: fm.Version, CurrentVersion: current.Version, DiffTuyos: d})
+			}
+			if d == "" {
+				fmt.Fprintln(os.Stdout, "sin diferencias")
+			} else {
+				fmt.Fprint(os.Stdout, d)
+			}
+			return nil
+		}
+		report, err := buildConflictReport(ctx, db, fm, current, mineBody, fm.Title)
+		if err != nil {
+			return err
+		}
+		return printConflictReport(o, report)
+	case "status":
+		fs := flag.NewFlagSet("note status", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id de la nota")
+		file := fs.String("file", "", "archivo .md con el frontmatter")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note status --id <id> --file <nota.md>")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if *id <= 0 || *file == "" {
+			return errors.New("faltan --id y --file")
+		}
+		data, err := os.ReadFile(*file)
+		if err != nil {
+			return fmt.Errorf("leyendo %s: %w", *file, err)
+		}
+		fm, mineBody, err := parseNoteFile(data)
+		if err != nil {
+			return err
+		}
+		if fm.ID != *id {
+			return fmt.Errorf("el archivo es de la nota %d, no de la %d", fm.ID, *id)
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		current, found, err := db.GetNote(ctx, *id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("nota con id %d no existe", *id)
+		}
+		status := "limpia"
+		if current.Version != fm.Version || current.ContentHash != fm.ContentHash {
+			status = "en conflicto"
+		} else if mineBody != current.Body || fm.Title != current.Title {
+			status = "modificada"
+		}
+		if o.json {
+			return printJSON(noteStatusOut{ID: *id, Status: status, BaseVersion: fm.Version, CurrentVersion: current.Version})
+		}
+		fmt.Fprintf(os.Stdout, "nota %d: %s (tu versión v%d, actual v%d)\n", *id, status, fm.Version, current.Version)
 		return nil
 	default:
 		return fmt.Errorf("subcomando de note desconocido %q (usa: pizarra note --help)", args[0])

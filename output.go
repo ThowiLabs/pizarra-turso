@@ -92,6 +92,36 @@ type noteHistoryOut struct {
 	ChangeType string `json:"change_type"`
 }
 
+// conflictOut es el reporte de un checkin bloqueado por
+// conflicto: diff de otros y diff tuyo, y la fusión con marcas
+// si se intentó --merge y tuvo conflictos.
+type conflictOut struct {
+	Conflict       bool   `json:"conflict"`
+	ID             int64  `json:"id"`
+	BaseVersion    int64  `json:"base_version"`
+	CurrentVersion int64  `json:"current_version"`
+	DiffOtros      string `json:"diff_otros,omitempty"`
+	DiffTuyos      string `json:"diff_tuyos,omitempty"`
+	Merged         string `json:"merged,omitempty"`
+}
+
+// noteCheckoutOut es la respuesta JSON de note checkout.
+type noteCheckoutOut struct {
+	ID          int64  `json:"id"`
+	BoardID     int64  `json:"board_id"`
+	Version     int64  `json:"version"`
+	ContentHash string `json:"content_hash"`
+	Path        string `json:"path"`
+}
+
+// noteStatusOut es la respuesta JSON de note status.
+type noteStatusOut struct {
+	ID             int64  `json:"id"`
+	Status         string `json:"status"`
+	BaseVersion    int64  `json:"base_version"`
+	CurrentVersion int64  `json:"current_version"`
+}
+
 type messageOut struct {
 	ID        int64  `json:"id"`
 	BoardID   *int64 `json:"board_id"`
