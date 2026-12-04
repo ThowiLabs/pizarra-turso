@@ -38,6 +38,14 @@ type mockBoard struct {
 type mockNote struct {
 	id, boardID                    int64
 	title, body, author, createdAt string
+	version                        int64
+	updatedAt, updatedBy, hash     string
+}
+
+type mockNoteHistory struct {
+	id, noteID, version   int64
+	title, body, author   string
+	changedAt, changeType string
 }
 
 type mockMessage struct {
@@ -86,6 +94,7 @@ type mockDB struct {
 	boards             map[int64]*mockBoard
 	boardsByName       map[string]int64
 	notes              map[int64]*mockNote
+	noteHistory        map[int64]*mockNoteHistory
 	messages           map[int64]*mockMessage
 	dms                map[int64]*mockDM
 	secrets            map[string]*mockSecret
@@ -93,6 +102,7 @@ type mockDB struct {
 	nextUser           int64
 	nextBoard          int64
 	nextNote           int64
+	nextHistory        int64
 	nextMessage        int64
 	nextDM             int64
 	nextSecret         int64
@@ -108,11 +118,12 @@ func newMockDB() *mockDB {
 		boards:       map[int64]*mockBoard{},
 		boardsByName: map[string]int64{},
 		notes:        map[int64]*mockNote{},
+		noteHistory:  map[int64]*mockNoteHistory{},
 		messages:     map[int64]*mockMessage{},
 		dms:          map[int64]*mockDM{},
 		secrets:      map[string]*mockSecret{},
 		shares:       map[string]*mockShare{},
-		nextUser:     1, nextBoard: 1, nextNote: 1, nextMessage: 1, nextDM: 1, nextSecret: 1, nextShare: 1,
+		nextUser:     1, nextBoard: 1, nextNote: 1, nextHistory: 1, nextMessage: 1, nextDM: 1, nextSecret: 1, nextShare: 1,
 	}
 }
 
@@ -266,7 +277,8 @@ func (m *mockDB) pragmaRows(table string) [][]mockCell {
 	cols := map[string][]col{
 		"users":           {{"id", "0"}, {"name", "1"}, {"password_hash", "1"}, {"token", "1"}, {"created_at", "1"}},
 		"boards":          {{"id", "0"}, {"name", "1"}, {"created_at", "1"}},
-		"notes":           {{"id", "0"}, {"board_id", "1"}, {"title", "1"}, {"body", "1"}, {"author", "1"}, {"created_at", "1"}},
+		"notes":           {{"id", "0"}, {"board_id", "1"}, {"title", "1"}, {"body", "1"}, {"author", "1"}, {"created_at", "1"}, {"version", "1"}, {"updated_at", "1"}, {"updated_by", "1"}, {"content_hash", "1"}},
+		"note_history":    {{"id", "0"}, {"note_id", "1"}, {"version", "1"}, {"title", "1"}, {"body", "1"}, {"author", "1"}, {"changed_at", "1"}, {"change_type", "1"}},
 		"messages":        {{"id", "0"}, {"board_id", "0"}, {"author", "1"}, {"body", "1"}, {"note_id", "0"}, {"note_board", "0"}, {"reply_to", "0"}, {"created_at", "1"}},
 		"direct_messages": {{"id", "0"}, {"sender_id", "1"}, {"recipient_id", "1"}, {"body", "1"}, {"note_id", "0"}, {"reply_to", "0"}, {"created_at", "1"}, {"read_at", "0"}},
 		"secrets":         {{"id", "0"}, {"name", "1"}, {"value", "1"}, {"owner_id", "0"}, {"created_at", "1"}, {"updated_at", "0"}},
@@ -319,6 +331,9 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 		return m.buildResponse(nil, nil, 0, 0, "")
 	}
 	if strings.HasPrefix(sql, "DROP TABLE") {
+		return m.buildResponse(nil, nil, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "ALTER TABLE notes ADD COLUMN") {
 		return m.buildResponse(nil, nil, 0, 0, "")
 	}
 	if strings.HasPrefix(sql, "ALTER TABLE messages_new RENAME TO messages") {
@@ -574,24 +589,33 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 		return m.buildResponse(nil, nil, 1, 0, "")
 	}
 
-	// --- notes ---
+	// --- notas ---
+	noteCols := []string{"id", "board_id", "title", "body", "author", "created_at", "version", "updated_at", "updated_by", "content_hash"}
+	noteRow := func(n *mockNote) []mockCell {
+		return []mockCell{intCell(n.id), intCell(n.boardID), strCell(n.title), strCell(n.body), strCell(n.author), strCell(n.createdAt), intCell(n.version), strCell(n.updatedAt), strCell(n.updatedBy), strCell(n.hash)}
+	}
 	if strings.Contains(sql, "FROM notes WHERE id = ?") {
 		id, _ := argInt(vals, isNull, 0)
 		if n, ok := m.notes[id]; ok {
-			return m.buildResponse([]string{"id", "board_id", "title", "body", "author", "created_at"}, [][]mockCell{{intCell(n.id), intCell(n.boardID), strCell(n.title), strCell(n.body), strCell(n.author), strCell(n.createdAt)}}, 0, 0, "")
+			return m.buildResponse(noteCols, [][]mockCell{noteRow(n)}, 0, 0, "")
 		}
-		return m.buildResponse([]string{"id", "board_id", "title", "body", "author", "created_at"}, nil, 0, 0, "")
+		return m.buildResponse(noteCols, nil, 0, 0, "")
 	}
 	if strings.HasPrefix(sql, "INSERT INTO notes") {
 		boardID, _ := argInt(vals, isNull, 0)
 		id := m.nextNote
 		m.nextNote++
-		m.notes[id] = &mockNote{id: id, boardID: boardID, title: argStr(vals, isNull, 1), body: argStr(vals, isNull, 2), author: argStr(vals, isNull, 3), createdAt: "2026-12-04 00:00:00"}
+		title, body, author := argStr(vals, isNull, 1), argStr(vals, isNull, 2), argStr(vals, isNull, 3)
+		m.notes[id] = &mockNote{id: id, boardID: boardID, title: title, body: body, author: author, createdAt: "2026-12-04 00:00:00", version: 1, updatedAt: "2026-12-04 00:00:00", updatedBy: argStr(vals, isNull, 4), hash: argStr(vals, isNull, 5)}
 		return m.buildResponse(nil, nil, 1, id, "")
 	}
 	if strings.Contains(sql, "FROM notes WHERE board_id = ? AND id > ?") {
 		boardID, _ := argInt(vals, isNull, 0)
 		since, _ := argInt(vals, isNull, 1)
+		limit, ok := argInt(vals, isNull, 2)
+		if !ok || limit <= 0 {
+			limit = 50
+		}
 		ids := []int64{}
 		for id, n := range m.notes {
 			if n.boardID == boardID && id > since {
@@ -599,12 +623,157 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 			}
 		}
 		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		if int64(len(ids)) > limit {
+			ids = ids[:limit]
+		}
 		rows := [][]mockCell{}
 		for _, id := range ids {
-			n := m.notes[id]
-			rows = append(rows, []mockCell{intCell(n.id), intCell(n.boardID), strCell(n.title), strCell(n.body), strCell(n.author), strCell(n.createdAt)})
+			rows = append(rows, noteRow(m.notes[id]))
 		}
-		return m.buildResponse([]string{"id", "board_id", "title", "body", "author", "created_at"}, rows, 0, 0, "")
+		return m.buildResponse(noteCols, rows, 0, 0, "")
+	}
+	if strings.Contains(sql, "title LIKE ?") {
+		// Búsqueda: patrón en vals[0] ("%...%"), filtro opcional en
+		// vals[2] (board_id o id), límite en el último arg.
+		pat := argStr(vals, isNull, 0)
+		pat = strings.Trim(pat, "%")
+		pat = strings.NewReplacer(`\%`, `%`, `\_`, `_`, `\\`, `\`).Replace(pat)
+		patLower := strings.ToLower(pat)
+		var boardFilter, noteFilter int64 = -1, -1
+		if strings.Contains(sql, "AND board_id = ?") {
+			boardFilter, _ = argInt(vals, isNull, 2)
+		}
+		if strings.Contains(sql, "AND id = ?") {
+			noteFilter, _ = argInt(vals, isNull, 2)
+		}
+		limit, ok := argInt(vals, isNull, len(vals)-1)
+		if !ok || limit <= 0 {
+			limit = 10
+		}
+		ids := []int64{}
+		for id, n := range m.notes {
+			if boardFilter >= 0 && n.boardID != boardFilter {
+				continue
+			}
+			if noteFilter >= 0 && n.id != noteFilter {
+				continue
+			}
+			if patLower == "" || strings.Contains(strings.ToLower(n.title), patLower) || strings.Contains(strings.ToLower(n.body), patLower) {
+				ids = append(ids, id)
+			}
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		if int64(len(ids)) > limit {
+			ids = ids[:limit]
+		}
+		rows := [][]mockCell{}
+		for _, id := range ids {
+			rows = append(rows, noteRow(m.notes[id]))
+		}
+		return m.buildResponse(noteCols, rows, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "UPDATE notes SET title = ?") {
+		// Edición optimista: args título, cuerpo, autor, hash, id, versión.
+		title, body, author, hash := argStr(vals, isNull, 0), argStr(vals, isNull, 1), argStr(vals, isNull, 2), argStr(vals, isNull, 3)
+		id, _ := argInt(vals, isNull, 4)
+		expected, _ := argInt(vals, isNull, 5)
+		n, ok := m.notes[id]
+		if !ok || n.version != expected {
+			return m.buildResponse(nil, nil, 0, 0, "")
+		}
+		n.title, n.body, n.updatedBy, n.hash = title, body, author, hash
+		n.version++
+		n.updatedAt = "2026-12-04 00:00:01"
+		return m.buildResponse(nil, nil, 1, 0, "")
+	}
+	if strings.HasPrefix(sql, "UPDATE notes SET version = 1") {
+		// Backfill de la migración: args updated_at, updated_by, hash, id.
+		updatedAt, updatedBy, hash := argStr(vals, isNull, 0), argStr(vals, isNull, 1), argStr(vals, isNull, 2)
+		id, _ := argInt(vals, isNull, 3)
+		if n, ok := m.notes[id]; ok {
+			n.version = 1
+			n.updatedAt, n.updatedBy, n.hash = updatedAt, updatedBy, hash
+			return m.buildResponse(nil, nil, 1, 0, "")
+		}
+		return m.buildResponse(nil, nil, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "SELECT id, title, body, author, created_at FROM notes WHERE content_hash") {
+		rows := [][]mockCell{}
+		ids := []int64{}
+		for id, n := range m.notes {
+			if n.hash == "" {
+				ids = append(ids, id)
+			}
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		for _, id := range ids {
+			n := m.notes[id]
+			rows = append(rows, []mockCell{intCell(n.id), strCell(n.title), strCell(n.body), strCell(n.author), strCell(n.createdAt)})
+		}
+		return m.buildResponse([]string{"id", "title", "body", "author", "created_at"}, rows, 0, 0, "")
+	}
+	// --- historial de notas ---
+	historyRow := func(h *mockNoteHistory, withBody bool) []mockCell {
+		if withBody {
+			return []mockCell{intCell(h.id), intCell(h.noteID), intCell(h.version), strCell(h.title), strCell(h.body), strCell(h.author), strCell(h.changedAt), strCell(h.changeType)}
+		}
+		return []mockCell{intCell(h.id), intCell(h.noteID), intCell(h.version), strCell(h.title), strCell(h.author), strCell(h.changedAt), strCell(h.changeType)}
+	}
+	if strings.HasPrefix(sql, "INSERT INTO note_history") {
+		noteID, _ := argInt(vals, isNull, 0)
+		id := m.nextHistory
+		m.nextHistory++
+		if strings.Contains(sql, "datetime('now')") {
+			// Edición: args note_id, version, title, body, author, change_type.
+			version, _ := argInt(vals, isNull, 1)
+			m.noteHistory[id] = &mockNoteHistory{id: id, noteID: noteID, version: version, title: argStr(vals, isNull, 2), body: argStr(vals, isNull, 3), author: argStr(vals, isNull, 4), changedAt: "2026-12-04 00:00:01", changeType: argStr(vals, isNull, 5)}
+		} else {
+			// Backfill: args note_id, title, body, author, changed_at.
+			m.noteHistory[id] = &mockNoteHistory{id: id, noteID: noteID, version: 1, title: argStr(vals, isNull, 1), body: argStr(vals, isNull, 2), author: argStr(vals, isNull, 3), changedAt: argStr(vals, isNull, 4), changeType: "created"}
+		}
+		return m.buildResponse(nil, nil, 1, id, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM note_history WHERE note_id = ?") {
+		noteID, _ := argInt(vals, isNull, 0)
+		var n int64
+		for id, h := range m.noteHistory {
+			if h.noteID == noteID {
+				delete(m.noteHistory, id)
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if strings.Contains(sql, "FROM note_history WHERE note_id = ? AND version = ?") {
+		noteID, _ := argInt(vals, isNull, 0)
+		version, _ := argInt(vals, isNull, 1)
+		cols := []string{"id", "note_id", "version", "title", "body", "author", "changed_at", "change_type"}
+		for _, h := range m.noteHistory {
+			if h.noteID == noteID && h.version == version {
+				return m.buildResponse(cols, [][]mockCell{historyRow(h, true)}, 0, 0, "")
+			}
+		}
+		return m.buildResponse(cols, nil, 0, 0, "")
+	}
+	if strings.Contains(sql, "FROM note_history WHERE note_id = ?") {
+		noteID, _ := argInt(vals, isNull, 0)
+		withBody := strings.Contains(sql, ", body,")
+		cols := []string{"id", "note_id", "version", "title", "author", "changed_at", "change_type"}
+		if withBody {
+			cols = []string{"id", "note_id", "version", "title", "body", "author", "changed_at", "change_type"}
+		}
+		ids := []int64{}
+		for id, h := range m.noteHistory {
+			if h.noteID == noteID {
+				ids = append(ids, id)
+			}
+		}
+		sort.Slice(ids, func(i, j int) bool { return m.noteHistory[ids[i]].version < m.noteHistory[ids[j]].version })
+		rows := [][]mockCell{}
+		for _, id := range ids {
+			rows = append(rows, historyRow(m.noteHistory[id], withBody))
+		}
+		return m.buildResponse(cols, rows, 0, 0, "")
 	}
 
 	// --- messages ---

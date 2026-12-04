@@ -8,7 +8,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -51,10 +53,74 @@ func OpenDB(ctx context.Context, cfg Config) (*DB, error) {
 	if err := db.migrateMessagesBoardNullable(ctx); err != nil {
 		return nil, err
 	}
+	if err := db.migrateNotesVersioning(ctx); err != nil {
+		return nil, err
+	}
 	if err := db.EnsureColumns(ctx); err != nil {
 		return nil, err
 	}
 	return db, nil
+}
+
+// migrateNotesVersioning añade a notes las columnas de control de
+// cambios (tarea 05) a bases creadas con el esquema viejo, sin
+// perder datos. Si las columnas ya existen (base nueva), solo
+// hace el backfill de las notas que aún no tienen hash. El
+// backfill también deja en note_history la foto de la versión 1
+// (change_type=created), para que el checkout/checkin de la
+// tarea 06 siempre tenga una base con la que comparar.
+// Idempotente: una segunda pasada no encuentra filas sin hash.
+func (db *DB) migrateNotesVersioning(ctx context.Context) error {
+	res, err := db.client.Query(ctx, `SELECT name FROM pragma_table_info('notes')`)
+	if err != nil {
+		return fmt.Errorf("comprobando columnas de notes: %w", err)
+	}
+	have := map[string]bool{}
+	for _, row := range res.Rows {
+		if len(row) > 0 {
+			have[row[0].String()] = true
+		}
+	}
+	for col, def := range map[string]string{
+		"version":      "INTEGER NOT NULL DEFAULT 1",
+		"updated_at":   "TEXT NOT NULL DEFAULT (datetime('now'))",
+		"updated_by":   "TEXT NOT NULL DEFAULT ''",
+		"content_hash": "TEXT NOT NULL DEFAULT ''",
+	} {
+		if have[col] {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE notes ADD COLUMN %s %s", col, def)
+		if _, err := db.client.Execute(ctx, stmt); err != nil {
+			return fmt.Errorf("añadiendo notes.%s: %w", col, err)
+		}
+	}
+	// Backfill de las notas sin hash: versión 1, updated_at =
+	// created_at, updated_by = author, hash calculado en Go
+	// (SQLite no tiene SHA-256) y foto de la versión 1 en el
+	// historial. Las notas nuevas ya nacen con hash (AddNote).
+	rows, err := db.client.Query(ctx, "SELECT id, title, body, author, created_at FROM notes WHERE content_hash IS NULL OR content_hash = ''")
+	if err != nil {
+		return fmt.Errorf("buscando notas sin hash: %w", err)
+	}
+	for _, row := range rows.Rows {
+		if len(row) < 5 {
+			continue
+		}
+		id, err := row[0].Int64()
+		if err != nil {
+			return fmt.Errorf("leyendo id en backfill: %w", err)
+		}
+		title, body, author, createdAt := row[1].String(), row[2].String(), row[3].String(), row[4].String()
+		hash := noteHash(title, body)
+		if _, err := db.client.Execute(ctx, "UPDATE notes SET version = 1, updated_at = ?, updated_by = ?, content_hash = ? WHERE id = ?", createdAt, author, hash, id); err != nil {
+			return fmt.Errorf("backfill de nota %d: %w", id, err)
+		}
+		if _, err := db.client.Execute(ctx, "INSERT INTO note_history (note_id, version, title, body, author, changed_at, change_type) VALUES (?, 1, ?, ?, ?, ?, 'created')", id, title, body, author, createdAt); err != nil {
+			return fmt.Errorf("historial de nota %d: %w", id, err)
+		}
+	}
+	return nil
 }
 
 // migrateMessagesBoardNullable migra una tabla messages creada
@@ -146,7 +212,8 @@ func truncateStmt(s string) string {
 var requiredColumns = map[string][]string{
 	"users":           {"id", "name", "password_hash", "token", "created_at"},
 	"boards":          {"id", "name", "created_at"},
-	"notes":           {"id", "board_id", "title", "body", "author", "created_at"},
+	"notes":           {"id", "board_id", "title", "body", "author", "created_at", "version", "updated_at", "updated_by", "content_hash"},
+	"note_history":    {"id", "note_id", "version", "title", "body", "author", "changed_at", "change_type"},
 	"messages":        {"id", "board_id", "author", "body", "note_id", "note_board", "reply_to", "created_at"},
 	"direct_messages": {"id", "sender_id", "recipient_id", "body", "note_id", "reply_to", "created_at", "read_at"},
 	"secrets":         {"id", "name", "value", "owner_id", "created_at", "updated_at"},
@@ -473,7 +540,7 @@ func (db *DB) DeleteBoard(ctx context.Context, id int64) (bool, error) {
 	// Notas del tablero, paginando con since hasta agotarlas.
 	var since int64
 	for {
-		notes, err := db.ListNotes(ctx, id, since)
+		notes, err := db.ListNotes(ctx, id, since, 50)
 		if err != nil {
 			return false, err
 		}
@@ -481,6 +548,9 @@ func (db *DB) DeleteBoard(ctx context.Context, id int64) (bool, error) {
 			break
 		}
 		for _, n := range notes {
+			if _, err := db.client.Execute(ctx, "DELETE FROM note_history WHERE note_id = ?", n.ID); err != nil {
+				return false, err
+			}
 			if _, err := db.client.Execute(ctx, "UPDATE messages SET note_id = NULL, note_board = '' WHERE note_id = ?", n.ID); err != nil {
 				return false, err
 			}
@@ -537,20 +607,39 @@ func (db *DB) DeleteUser(ctx context.Context, id int64) (bool, error) {
 
 // --- notas ---
 
-// Note es una nota de un tablero.
+// Note es una nota de un tablero. Version, UpdatedAt, UpdatedBy y
+// ContentHash son el control de cambios de la tarea 05: cada
+// edición sube version en 1 y recalcula el hash; el bloqueo
+// optimista compara version antes de escribir.
 type Note struct {
-	ID        int64
-	BoardID   int64
-	BoardName string
-	Title     string
-	Body      string
-	Author    string
-	CreatedAt string
+	ID          int64
+	BoardID     int64
+	BoardName   string
+	Title       string
+	Body        string
+	Author      string
+	CreatedAt   string
+	Version     int64
+	UpdatedAt   string
+	UpdatedBy   string
+	ContentHash string
 }
+
+// noteHash es el hash de contenido de una nota: SHA-256 en hex de
+// título + "\n" + cuerpo. Lo calculan AddNote, EditNote y la
+// migración; el checkout/checkin lo compara para detectar cambios.
+func noteHash(title, body string) string {
+	sum := sha256.Sum256([]byte(title + "\n" + body))
+	return hex.EncodeToString(sum[:])
+}
+
+// noteColumns es la lista canónica de columnas de notes, en el
+// orden que usan GetNote, ListNotes y SearchNotes.
+const noteColumns = "id, board_id, title, body, author, created_at, version, updated_at, updated_by, content_hash"
 
 // GetNote busca una nota por id (único en toda la base).
 func (db *DB) GetNote(ctx context.Context, id int64) (Note, bool, error) {
-	res, err := db.client.Query(ctx, "SELECT id, board_id, title, body, author, created_at FROM notes WHERE id = ?", id)
+	res, err := db.client.Query(ctx, "SELECT "+noteColumns+" FROM notes WHERE id = ?", id)
 	if err != nil {
 		return Note{}, false, err
 	}
@@ -561,7 +650,7 @@ func (db *DB) GetNote(ctx context.Context, id int64) (Note, bool, error) {
 }
 
 func scanNote(row []turso.Value) (Note, bool, error) {
-	if len(row) < 6 {
+	if len(row) < 10 {
 		return Note{}, false, errors.New("fila de nota incompleta")
 	}
 	id, err := row[0].Int64()
@@ -572,12 +661,17 @@ func scanNote(row []turso.Value) (Note, bool, error) {
 	if err != nil {
 		return Note{}, false, err
 	}
-	return Note{ID: id, BoardID: boardID, Title: row[2].String(), Body: row[3].String(), Author: row[4].String(), CreatedAt: row[5].String()}, true, nil
+	version, err := row[6].Int64()
+	if err != nil {
+		return Note{}, false, err
+	}
+	return Note{ID: id, BoardID: boardID, Title: row[2].String(), Body: row[3].String(), Author: row[4].String(), CreatedAt: row[5].String(), Version: version, UpdatedAt: row[7].String(), UpdatedBy: row[8].String(), ContentHash: row[9].String()}, true, nil
 }
 
-// AddNote inserta una nota en el tablero dado (por id).
+// AddNote inserta una nota en el tablero dado (por id). Nace en
+// versión 1, con updated_by = author y su hash de contenido.
 func (db *DB) AddNote(ctx context.Context, boardID int64, title, body, author string) (Note, error) {
-	res, err := db.client.Execute(ctx, "INSERT INTO notes (board_id, title, body, author) VALUES (?, ?, ?, ?)", boardID, title, body, author)
+	res, err := db.client.Execute(ctx, "INSERT INTO notes (board_id, title, body, author, updated_by, content_hash) VALUES (?, ?, ?, ?, ?, ?)", boardID, title, body, author, author, noteHash(title, body))
 	if err != nil {
 		return Note{}, err
 	}
@@ -595,9 +689,12 @@ func (db *DB) AddNote(ctx context.Context, boardID int64, title, body, author st
 }
 
 // ListNotes lista las notas de un tablero, con id > since (watermark
-// del hook, 0 = todas), ordenadas por id, límite 50.
-func (db *DB) ListNotes(ctx context.Context, boardID, since int64) ([]Note, error) {
-	res, err := db.client.Query(ctx, "SELECT id, board_id, title, body, author, created_at FROM notes WHERE board_id = ? AND id > ? ORDER BY id LIMIT 50", boardID, since)
+// del hook, 0 = todas), ordenadas por id. limit <= 0 = 50.
+func (db *DB) ListNotes(ctx context.Context, boardID, since, limit int64) ([]Note, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	res, err := db.client.Query(ctx, "SELECT "+noteColumns+" FROM notes WHERE board_id = ? AND id > ? ORDER BY id LIMIT ?", boardID, since, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -612,15 +709,229 @@ func (db *DB) ListNotes(ctx context.Context, boardID, since int64) ([]Note, erro
 	return notes, nil
 }
 
+// NoteSearchResult es una coincidencia de note search: sin cuerpo
+// completo, solo un fragmento alrededor de la primera coincidencia.
+type NoteSearchResult struct {
+	ID      int64
+	BoardID int64
+	Title   string
+	Snippet string
+}
+
+// SearchNotes busca una palabra en título y cuerpo. Sin boardID ni
+// noteID, busca en todas las pizarras (global); con boardID, solo
+// en ese tablero; con noteID, solo dentro de esa nota. LIKE con
+// %, _ y \ escapados. limit <= 0 = 10, máx 50.
+func (db *DB) SearchNotes(ctx context.Context, query string, boardID, noteID, limit int64) ([]NoteSearchResult, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	pattern := "%" + esc.Replace(query) + "%"
+	var res turso.Result
+	var err error
+	switch {
+	case noteID > 0:
+		res, err = db.client.Query(ctx, "SELECT "+noteColumns+" FROM notes WHERE (title LIKE ? OR body LIKE ?) AND id = ? ORDER BY id LIMIT ?", pattern, pattern, noteID, limit)
+	case boardID > 0:
+		res, err = db.client.Query(ctx, "SELECT "+noteColumns+" FROM notes WHERE (title LIKE ? OR body LIKE ?) AND board_id = ? ORDER BY id LIMIT ?", pattern, pattern, boardID, limit)
+	default:
+		res, err = db.client.Query(ctx, "SELECT "+noteColumns+" FROM notes WHERE (title LIKE ? OR body LIKE ?) ORDER BY id LIMIT ?", pattern, pattern, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NoteSearchResult, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		n, _, err := scanNote(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, NoteSearchResult{ID: n.ID, BoardID: n.BoardID, Title: n.Title, Snippet: searchSnippet(n.Title, n.Body, query)})
+	}
+	return out, nil
+}
+
+// searchSnippet devuelve ~120 caracteres alrededor de la primera
+// coincidencia de query (insensible a mayúsculas) en título o
+// cuerpo, con … en los extremos recortados. Sin coincidencia
+// (no debería pasar: el LIKE ya filtró), devuelve el inicio.
+func searchSnippet(title, body, query string) string {
+	text := title
+	if strings.Contains(strings.ToLower(body), strings.ToLower(query)) {
+		text = body
+	}
+	lower := strings.ToLower(text)
+	idx := strings.Index(lower, strings.ToLower(query))
+	if idx < 0 {
+		if len(text) > 120 {
+			return text[:120] + "…"
+		}
+		return text
+	}
+	// Recortar por runas, no por bytes, para no partir UTF-8.
+	runes := []rune(text)
+	before := len([]rune(text[:idx]))
+	start := before - 60
+	if start < 0 {
+		start = 0
+	}
+	end := before + len([]rune(query)) + 60
+	if end > len(runes) {
+		end = len(runes)
+	}
+	snip := string(runes[start:end])
+	if start > 0 {
+		snip = "…" + snip
+	}
+	if end < len(runes) {
+		snip += "…"
+	}
+	return snip
+}
+
+// NoteHistory es una versión anterior de una nota.
+type NoteHistory struct {
+	ID         int64
+	NoteID     int64
+	Version    int64
+	Title      string
+	Body       string
+	Author     string
+	ChangedAt  string
+	ChangeType string
+}
+
+// EditNote actualiza título y cuerpo con bloqueo optimista: solo
+// escribe si la versión actual es expectedVersion; si otro agente
+// la cambió entre la lectura y la escritura, affected es 0 y es
+// error (no sobrescribe en silencio). Guarda la versión anterior
+// en note_history con changeType, y devuelve la nota nueva.
+// changeType: edit, checkin, merge, force-overwrite, restore.
+func (db *DB) EditNote(ctx context.Context, id int64, title, body, author string, expectedVersion int64, changeType string) (Note, error) {
+	old, found, err := db.GetNote(ctx, id)
+	if err != nil {
+		return Note{}, err
+	}
+	if !found {
+		return Note{}, fmt.Errorf("nota con id %d no existe", id)
+	}
+	hash := noteHash(title, body)
+	res, err := db.client.Execute(ctx, "UPDATE notes SET title = ?, body = ?, version = version + 1, updated_at = datetime('now'), updated_by = ?, content_hash = ? WHERE id = ? AND version = ?", title, body, author, hash, id, expectedVersion)
+	if err != nil {
+		return Note{}, err
+	}
+	if res.Affected != 1 {
+		return Note{}, errors.New("la nota cambió desde que la leíste: vuelve a leerla (note get) y reintenta")
+	}
+	if _, err := db.client.Execute(ctx, "INSERT INTO note_history (note_id, version, title, body, author, changed_at, change_type) VALUES (?, ?, ?, ?, ?, datetime('now'), ?)", id, old.Version, old.Title, old.Body, old.Author, changeType); err != nil {
+		return Note{}, fmt.Errorf("guardando historial: %w", err)
+	}
+	n, found, err := db.GetNote(ctx, id)
+	if err != nil {
+		return Note{}, err
+	}
+	if !found {
+		return Note{}, fmt.Errorf("nota con id %d no existe", id)
+	}
+	return n, nil
+}
+
+// ListNoteHistory lista las versiones anteriores de una nota,
+// ordenadas por versión. withBody=false no trae cuerpos (ahorro
+// de tokens); con withBody=true, sí.
+func (db *DB) ListNoteHistory(ctx context.Context, noteID int64, withBody bool) ([]NoteHistory, error) {
+	var res turso.Result
+	var err error
+	if withBody {
+		res, err = db.client.Query(ctx, "SELECT id, note_id, version, title, body, author, changed_at, change_type FROM note_history WHERE note_id = ? ORDER BY version", noteID)
+	} else {
+		res, err = db.client.Query(ctx, "SELECT id, note_id, version, title, author, changed_at, change_type FROM note_history WHERE note_id = ? ORDER BY version", noteID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NoteHistory, 0, len(res.Rows))
+	for _, row := range res.Rows {
+		h, err := scanNoteHistory(row, withBody)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, nil
+}
+
+// GetNoteHistoryVersion busca la foto de una versión concreta en
+// el historial. found=false si esa versión no está guardada.
+func (db *DB) GetNoteHistoryVersion(ctx context.Context, noteID, version int64) (NoteHistory, bool, error) {
+	res, err := db.client.Query(ctx, "SELECT id, note_id, version, title, body, author, changed_at, change_type FROM note_history WHERE note_id = ? AND version = ?", noteID, version)
+	if err != nil {
+		return NoteHistory{}, false, err
+	}
+	if len(res.Rows) == 0 {
+		return NoteHistory{}, false, nil
+	}
+	h, err := scanNoteHistory(res.Rows[0], true)
+	if err != nil {
+		return NoteHistory{}, false, err
+	}
+	return h, true, nil
+}
+
+func scanNoteHistory(row []turso.Value, withBody bool) (NoteHistory, error) {
+	if withBody {
+		if len(row) < 8 {
+			return NoteHistory{}, errors.New("fila de historial incompleta")
+		}
+		id, err := row[0].Int64()
+		if err != nil {
+			return NoteHistory{}, err
+		}
+		noteID, err := row[1].Int64()
+		if err != nil {
+			return NoteHistory{}, err
+		}
+		version, err := row[2].Int64()
+		if err != nil {
+			return NoteHistory{}, err
+		}
+		return NoteHistory{ID: id, NoteID: noteID, Version: version, Title: row[3].String(), Body: row[4].String(), Author: row[5].String(), ChangedAt: row[6].String(), ChangeType: row[7].String()}, nil
+	}
+	if len(row) < 7 {
+		return NoteHistory{}, errors.New("fila de historial incompleta")
+	}
+	id, err := row[0].Int64()
+	if err != nil {
+		return NoteHistory{}, err
+	}
+	noteID, err := row[1].Int64()
+	if err != nil {
+		return NoteHistory{}, err
+	}
+	version, err := row[2].Int64()
+	if err != nil {
+		return NoteHistory{}, err
+	}
+	return NoteHistory{ID: id, NoteID: noteID, Version: version, Title: row[3].String(), Author: row[4].String(), ChangedAt: row[5].String(), ChangeType: row[6].String()}, nil
+}
+
 // DeleteNote borra una nota por id. Las referencias a la nota
 // en mensajes y DMs se anulan (note_id NULL, note_board ”) para
-// no borrar el historial de chat; la nota en sí desaparece.
-// Devuelve found=false si no existe.
+// no borrar el historial de chat; la nota en sí desaparece, y
+// con ella su historial de versiones. Devuelve found=false si
+// no existe.
 func (db *DB) DeleteNote(ctx context.Context, id int64) (bool, error) {
 	if _, found, err := db.GetNote(ctx, id); err != nil {
 		return false, err
 	} else if !found {
 		return false, nil
+	}
+	if _, err := db.client.Execute(ctx, "DELETE FROM note_history WHERE note_id = ?", id); err != nil {
+		return false, err
 	}
 	if _, err := db.client.Execute(ctx, "UPDATE messages SET note_id = NULL, note_board = '' WHERE note_id = ?", id); err != nil {
 		return false, err

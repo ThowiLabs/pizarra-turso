@@ -31,8 +31,28 @@ CREATE TABLE IF NOT EXISTS notes (
     body       TEXT NOT NULL DEFAULT '',
     author     TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    version    INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_by TEXT NOT NULL DEFAULT '',
+    content_hash TEXT NOT NULL DEFAULT '',
     CHECK (length(title) <= 200),
     CHECK (length(body) <= 20000)
+);
+
+-- note_history: una fila por versión anterior de una nota, para
+-- auditar y restaurar (tarea 05). change_type: created, edit,
+-- checkin, merge, force-overwrite, restore. La versión actual
+-- vive en notes; aquí solo están las anteriores. Al borrar una
+-- nota se borra su historial.
+CREATE TABLE IF NOT EXISTS note_history (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_id    INTEGER NOT NULL REFERENCES notes (id),
+    version    INTEGER NOT NULL,
+    title      TEXT NOT NULL,
+    body       TEXT NOT NULL DEFAULT '',
+    author     TEXT NOT NULL,
+    changed_at TEXT NOT NULL DEFAULT (datetime('now')),
+    change_type TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -93,6 +113,7 @@ CREATE TABLE IF NOT EXISTS shares (
 );
 
 CREATE INDEX IF NOT EXISTS idx_shares_code ON shares (code);
+CREATE INDEX IF NOT EXISTS idx_note_history_note ON note_history (note_id, version);
 
 CREATE INDEX IF NOT EXISTS idx_notes_board_created ON notes (board_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_board_created ON messages (board_id, created_at);

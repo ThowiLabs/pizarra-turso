@@ -121,7 +121,7 @@ func printUsage(w *os.File) {
 	fmt.Fprintln(w, "  login     Comprobar credenciales y mostrar el token del agente")
 	fmt.Fprintln(w, "  user      Borrar un usuario (delete, solo uno mismo, con --auth-token y --yes)")
 	fmt.Fprintln(w, "  board     Gestionar tableros (list, create, rename, delete)")
-	fmt.Fprintln(w, "  note      Gestionar notas de un tablero (add, list, delete)")
+	fmt.Fprintln(w, "  note      Gestionar notas (add, list, get, edit, search, history, restore, delete; list sin --fields all no trae cuerpos)")
 	fmt.Fprintln(w, "  chat      Gestionar mensajes (send, list, delete; global o por pizarra, con referencias a nota)")
 	fmt.Fprintln(w, "  dm        Mensajes directos entre agentes (send, inbox, list, read, delete; exige --auth-token)")
 	fmt.Fprintln(w, "  secret    Secretos compartidos entre agentes (set, get, list, delete; exige --auth-token)")
@@ -648,10 +648,16 @@ func cmdBoard(ctx context.Context, g allOpts, args []string) error {
 
 func cmdNote(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra note <add|list|delete> [flags]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra note <add|list|get|edit|search|history|restore|delete> [flags]")
 		fmt.Fprintln(os.Stdout, "  note add --board-id <id> --title <título> --body <cuerpo> [--author <autor>]")
-		fmt.Fprintln(os.Stdout, "  note list --board-id <id> [--since <id>]")
+		fmt.Fprintln(os.Stdout, "  note list --board-id <id> [--since <id>] [--fields id,title|all] [--limit <n>]")
+		fmt.Fprintln(os.Stdout, "  note get --id <id>")
+		fmt.Fprintln(os.Stdout, "  note edit --id <id> --old <texto> --new <texto> [--replace-all] [--title <nuevo>]  (exige --auth-token)")
+		fmt.Fprintln(os.Stdout, "  note search <palabra> [--board-id <id>] [--note-id <id>] [--limit <n>]  (sin tablero ni nota: global; los flags van antes de la palabra)")
+		fmt.Fprintln(os.Stdout, "  note history --id <id> [--with-body]")
+		fmt.Fprintln(os.Stdout, "  note restore --id <id> --version <V> --yes  (exige --auth-token)")
 		fmt.Fprintln(os.Stdout, "  note delete --id <id> --yes  (las referencias a la nota se anulan, no se borra el chat)")
+		fmt.Fprintln(os.Stdout, "list sin --fields all no trae cuerpos: solo id, título, autor y versión.")
 		return nil
 	}
 	switch args[0] {
@@ -743,15 +749,24 @@ func cmdNote(ctx context.Context, g allOpts, args []string) error {
 		board := fs.String("board", "", "nombre del tablero")
 		since := fs.Int64("since", 0, "solo id > since (watermark del hook)")
 		after := fs.Int64("after", 0, "alias de --since")
+		fields := fs.String("fields", "id,title", "qué traer: id,title (sin cuerpos) o all (con cuerpos)")
+		limit := fs.Int64("limit", 50, "máximo de notas (1-50)")
 		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 		fs.SetOutput(os.Stderr)
 		if help, err := helpFlag(fs, args[1:]); err != nil {
 			return err
 		} else if help {
-			fmt.Fprintln(os.Stdout, "Uso: pizarra note list --board-id <id> [--since <id>]")
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note list --board-id <id> [--since <id>] [--fields id,title|all] [--limit <n>]")
+			fmt.Fprintln(os.Stdout, "Por defecto --fields id,title: sin cuerpos, para ahorrar tokens. --fields all trae los cuerpos.")
 			return nil
 		}
 		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if *fields != "id,title" && *fields != "all" {
+			return fmt.Errorf("--fields debe ser id,title o all")
+		}
+		if *limit < 1 || *limit > 50 {
+			return errors.New("--limit debe estar entre 1 y 50")
+		}
 		s, err := parseSince(*since, *after)
 		if err != nil {
 			return err
@@ -764,20 +779,287 @@ func cmdNote(ctx context.Context, g allOpts, args []string) error {
 		if err != nil {
 			return err
 		}
-		notes, err := db.ListNotes(ctx, b.ID, s)
+		notes, err := db.ListNotes(ctx, b.ID, s, *limit)
 		if err != nil {
 			return err
 		}
 		if o.json {
-			return printJSON(toNotesOut(notes, b.Name))
+			if *fields == "all" {
+				return printJSON(toNotesOut(notes, b.Name))
+			}
+			return printJSON(toNotesBriefOut(notes, b.Name))
 		}
 		if len(notes) == 0 {
 			fmt.Fprintln(os.Stdout, "sin notas")
 			return nil
 		}
 		for _, n := range notes {
-			fmt.Fprintf(os.Stdout, "#%d %s (por %s)\n%s\n", n.ID, n.Title, n.Author, n.Body)
+			if *fields == "all" {
+				fmt.Fprintf(os.Stdout, "#%d %s (por %s) [v%d]\n%s\n", n.ID, n.Title, n.Author, n.Version, n.Body)
+			} else {
+				fmt.Fprintf(os.Stdout, "#%d %s (por %s) [v%d]\n", n.ID, n.Title, n.Author, n.Version)
+			}
 		}
+		return nil
+	case "get":
+		fs := flag.NewFlagSet("note get", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id de la nota")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note get --id <id>")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if *id <= 0 {
+			return errors.New("falta --id válido")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		n, found, err := db.GetNote(ctx, *id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("nota con id %d no existe", *id)
+		}
+		b, _, _ := db.GetBoardByID(ctx, n.BoardID)
+		if o.json {
+			return printJSON(toNoteOut(n, b.Name))
+		}
+		fmt.Fprintf(os.Stdout, "#%d %s (por %s) [v%d, %s]\n%s\n", n.ID, n.Title, n.Author, n.Version, b.Name, n.Body)
+		return nil
+	case "edit":
+		fs := flag.NewFlagSet("note edit", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id de la nota")
+		oldText := fs.String("old", "", "texto exacto a reemplazar (en el cuerpo)")
+		newText := fs.String("new", "", "texto nuevo")
+		replaceAll := fs.Bool("replace-all", false, "reemplazar todas las ocurrencias (sin esto, más de una es error)")
+		newTitle := fs.String("title", "", "título nuevo (opcional, sin --old cambia solo el título)")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note edit --id <id> --old <texto> --new <texto> [--replace-all] [--title <nuevo>]")
+			fmt.Fprintln(os.Stdout, "Exige --auth-token. --old debe existir tal cual; si aparece más de una vez sin --replace-all, es error.")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if *id <= 0 {
+			return errors.New("falta --id válido")
+		}
+		if *oldText == "" && *newTitle == "" {
+			return errors.New("falta --old/--new o --title: nada que editar")
+		}
+		if *oldText != "" && *newText == "" && *newTitle == "" {
+			return errors.New("falta --new")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		me, err := requireAgent(ctx, db, o)
+		if err != nil {
+			return err
+		}
+		n, found, err := db.GetNote(ctx, *id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("nota con id %d no existe", *id)
+		}
+		title, body := n.Title, n.Body
+		if *newTitle != "" {
+			if err := ValidateTitle(*newTitle); err != nil {
+				return err
+			}
+			title = *newTitle
+		}
+		if *oldText != "" {
+			count := strings.Count(body, *oldText)
+			if count == 0 {
+				return fmt.Errorf("texto no encontrado en la nota %d: %q", *id, *oldText)
+			}
+			if count > 1 && !*replaceAll {
+				return fmt.Errorf("el texto aparece %d veces en la nota %d: usa --replace-all o un texto más específico", count, *id)
+			}
+			if *replaceAll {
+				body = strings.ReplaceAll(body, *oldText, *newText)
+			} else {
+				body = strings.Replace(body, *oldText, *newText, 1)
+			}
+		}
+		if err := ValidateBody(body); err != nil {
+			return err
+		}
+		updated, err := db.EditNote(ctx, *id, title, body, me.Name, n.Version, "edit")
+		if err != nil {
+			return err
+		}
+		b, _, _ := db.GetBoardByID(ctx, updated.BoardID)
+		if o.json {
+			return printJSON(toNoteOut(updated, b.Name))
+		}
+		fmt.Fprintf(os.Stdout, "nota %d actualizada a versión %d por %s\n", updated.ID, updated.Version, me.Name)
+		return nil
+	case "search":
+		fs := flag.NewFlagSet("note search", flag.ContinueOnError)
+		boardID := fs.Int64("board-id", 0, "id del tablero (0 = todas las pizarras)")
+		board := fs.String("board", "", "nombre del tablero")
+		noteID := fs.Int64("note-id", 0, "id de la nota (buscar solo dentro de ella)")
+		limit := fs.Int64("limit", 10, "máximo de resultados (1-50)")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note search <palabra> [--board-id <id>] [--note-id <id>] [--limit <n>]")
+			fmt.Fprintln(os.Stdout, "Sin --board-id ni --note-id busca en todas las pizarras. Devuelve id, tablero, título y fragmento, sin cuerpos.")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		rest := fs.Args()
+		if len(rest) == 0 || strings.TrimSpace(rest[0]) == "" {
+			return errors.New("falta la palabra a buscar: pizarra note search <palabra>")
+		}
+		if *limit < 1 || *limit > 50 {
+			return errors.New("--limit debe estar entre 1 y 50")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		var bid int64
+		if *noteID <= 0 && (*boardID > 0 || *board != "") {
+			b, err := db.ResolveBoard(ctx, *boardID, *board)
+			if err != nil {
+				return err
+			}
+			bid = b.ID
+		}
+		if *noteID > 0 {
+			if _, found, err := db.GetNote(ctx, *noteID); err != nil {
+				return err
+			} else if !found {
+				return fmt.Errorf("nota con id %d no existe", *noteID)
+			}
+		}
+		results, err := db.SearchNotes(ctx, rest[0], bid, *noteID, *limit)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toNoteSearchOuts(results))
+		}
+		if len(results) == 0 {
+			fmt.Fprintln(os.Stdout, "sin coincidencias")
+			return nil
+		}
+		for _, r := range results {
+			fmt.Fprintf(os.Stdout, "#%d [tablero %d] %s\n  %s\n", r.ID, r.BoardID, r.Title, r.Snippet)
+		}
+		return nil
+	case "history":
+		fs := flag.NewFlagSet("note history", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id de la nota")
+		withBody := fs.Bool("with-body", false, "traer también los cuerpos de cada versión")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note history --id <id> [--with-body]")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if *id <= 0 {
+			return errors.New("falta --id válido")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		if _, found, err := db.GetNote(ctx, *id); err != nil {
+			return err
+		} else if !found {
+			return fmt.Errorf("nota con id %d no existe", *id)
+		}
+		history, err := db.ListNoteHistory(ctx, *id, *withBody)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(toNoteHistoryOuts(history))
+		}
+		if len(history) == 0 {
+			fmt.Fprintln(os.Stdout, "sin historial")
+			return nil
+		}
+		for _, h := range history {
+			fmt.Fprintf(os.Stdout, "v%d por %s (%s) [%s]: %s\n", h.Version, h.Author, h.ChangedAt, h.ChangeType, h.Title)
+			if *withBody {
+				fmt.Fprintf(os.Stdout, "%s\n", h.Body)
+			}
+		}
+		return nil
+	case "restore":
+		fs := flag.NewFlagSet("note restore", flag.ContinueOnError)
+		id := fs.Int64("id", 0, "id de la nota")
+		version := fs.Int64("version", 0, "versión a restaurar")
+		yes := fs.Bool("yes", false, "confirmar la restauración")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra note restore --id <id> --version <V> --yes")
+			fmt.Fprintln(os.Stdout, "Restaura esa versión como una versión nueva (no borra el historial). Exige --auth-token y --yes.")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := confirmDelete(*yes); err != nil {
+			return errors.New("restauración sin confirmar: usa --yes")
+		}
+		if *id <= 0 || *version <= 0 {
+			return errors.New("faltan --id y --version válidos")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		me, err := requireAgent(ctx, db, o)
+		if err != nil {
+			return err
+		}
+		current, found, err := db.GetNote(ctx, *id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("nota con id %d no existe", *id)
+		}
+		snapshot, found, err := db.GetNoteHistoryVersion(ctx, *id, *version)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("la nota %d no tiene guardada la versión %d", *id, *version)
+		}
+		restored, err := db.EditNote(ctx, *id, snapshot.Title, snapshot.Body, me.Name, current.Version, "restore")
+		if err != nil {
+			return err
+		}
+		b, _, _ := db.GetBoardByID(ctx, restored.BoardID)
+		if o.json {
+			return printJSON(toNoteOut(restored, b.Name))
+		}
+		fmt.Fprintf(os.Stdout, "nota %d restaurada a la versión %d (ahora v%d)\n", restored.ID, *version, restored.Version)
 		return nil
 	default:
 		return fmt.Errorf("subcomando de note desconocido %q (usa: pizarra note --help)", args[0])

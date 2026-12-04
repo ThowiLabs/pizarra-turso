@@ -44,13 +44,52 @@ type boardOut struct {
 }
 
 type noteOut struct {
+	ID          int64  `json:"id"`
+	BoardID     int64  `json:"board_id"`
+	Board       string `json:"board,omitempty"`
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	Author      string `json:"author"`
+	CreatedAt   string `json:"created_at"`
+	Version     int64  `json:"version"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
+	UpdatedBy   string `json:"updated_by,omitempty"`
+	ContentHash string `json:"content_hash,omitempty"`
+}
+
+// noteBriefOut es la nota sin cuerpo (list por defecto, tarea 05):
+// id, tablero, título, autor, versión. Sin body ni hash.
+type noteBriefOut struct {
 	ID        int64  `json:"id"`
 	BoardID   int64  `json:"board_id"`
 	Board     string `json:"board,omitempty"`
 	Title     string `json:"title"`
-	Body      string `json:"body"`
 	Author    string `json:"author"`
 	CreatedAt string `json:"created_at"`
+	Version   int64  `json:"version"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+// noteSearchOut es una coincidencia de note search: sin cuerpo,
+// solo el fragmento alrededor de la primera coincidencia.
+type noteSearchOut struct {
+	ID      int64  `json:"id"`
+	BoardID int64  `json:"board_id"`
+	Title   string `json:"title"`
+	Snippet string `json:"snippet"`
+}
+
+// noteHistoryOut es una versión anterior de una nota. Body solo
+// con --with-body (en JSON, vacío si no se pidió).
+type noteHistoryOut struct {
+	ID         int64  `json:"id"`
+	NoteID     int64  `json:"note_id"`
+	Version    int64  `json:"version"`
+	Title      string `json:"title"`
+	Body       string `json:"body,omitempty"`
+	Author     string `json:"author"`
+	ChangedAt  string `json:"changed_at"`
+	ChangeType string `json:"change_type"`
 }
 
 type messageOut struct {
@@ -121,13 +160,49 @@ func toBoardsOut(boards []Board) []boardOut {
 }
 
 func toNoteOut(n Note, boardName string) noteOut {
-	return noteOut{ID: n.ID, BoardID: n.BoardID, Board: boardName, Title: n.Title, Body: n.Body, Author: n.Author, CreatedAt: n.CreatedAt}
+	return noteOut{ID: n.ID, BoardID: n.BoardID, Board: boardName, Title: n.Title, Body: n.Body, Author: n.Author, CreatedAt: n.CreatedAt, Version: n.Version, UpdatedAt: n.UpdatedAt, UpdatedBy: n.UpdatedBy, ContentHash: n.ContentHash}
 }
 
 func toNotesOut(notes []Note, boardName string) []noteOut {
 	out := make([]noteOut, 0, len(notes))
 	for _, n := range notes {
 		out = append(out, toNoteOut(n, boardName))
+	}
+	return out
+}
+
+func toNoteBriefOut(n Note, boardName string) noteBriefOut {
+	return noteBriefOut{ID: n.ID, BoardID: n.BoardID, Board: boardName, Title: n.Title, Author: n.Author, CreatedAt: n.CreatedAt, Version: n.Version, UpdatedAt: n.UpdatedAt}
+}
+
+func toNotesBriefOut(notes []Note, boardName string) []noteBriefOut {
+	out := make([]noteBriefOut, 0, len(notes))
+	for _, n := range notes {
+		out = append(out, toNoteBriefOut(n, boardName))
+	}
+	return out
+}
+
+func toNoteSearchOut(r NoteSearchResult) noteSearchOut {
+	return noteSearchOut{ID: r.ID, BoardID: r.BoardID, Title: r.Title, Snippet: r.Snippet}
+}
+
+func toNoteSearchOuts(results []NoteSearchResult) []noteSearchOut {
+	out := make([]noteSearchOut, 0, len(results))
+	for _, r := range results {
+		out = append(out, toNoteSearchOut(r))
+	}
+	return out
+}
+
+func toNoteHistoryOut(h NoteHistory) noteHistoryOut {
+	return noteHistoryOut{ID: h.ID, NoteID: h.NoteID, Version: h.Version, Title: h.Title, Body: h.Body, Author: h.Author, ChangedAt: h.ChangedAt, ChangeType: h.ChangeType}
+}
+
+func toNoteHistoryOuts(history []NoteHistory) []noteHistoryOut {
+	out := make([]noteHistoryOut, 0, len(history))
+	for _, h := range history {
+		out = append(out, toNoteHistoryOut(h))
 	}
 	return out
 }
