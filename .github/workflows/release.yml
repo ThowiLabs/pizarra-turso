@@ -1,0 +1,100 @@
+# Release automática de pizarra-turso.
+#
+# Se dispara con push a main o manualmente (workflow_dispatch).
+# NO se dispara por pushes de tags: el trigger es solo la rama main,
+# y el tag lo crea este mismo workflow, así que no hay bucle.
+#
+# Qué hace, en orden:
+#   1. Tests (go test ./... y go vet ./...). Si fallan, no hay release.
+#   2. Calcula el tag en bash con git, sin acciones de terceros
+#      para el versionado: si no hay tags vX.Y.Z, empieza en v0.1.0;
+#      si hay, toma el último y sube el patch (+1). Si el tag ya
+#      existe, el workflow falla con mensaje claro en vez de
+#      sobrescribirlo.
+#   3. Compila el binario estático (CGO_ENABLED=0) para linux/amd64,
+#      linux/arm64, darwin/amd64, darwin/arm64 y windows/amd64,
+#      inyectando la versión con -ldflags "-X main.version=<tag>".
+#   4. Crea el tag, lo pushea y crea el Release de GitHub con la
+#      CLI gh del runner, usando el GITHUB_TOKEN automático del
+#      workflow (permisos contents: write). Sube los 5 binarios y
+#      SHA256SUMS como assets. El token del usuario NO se usa aquí.
+
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Tests
+        run: |
+          go test ./...
+          go vet ./...
+
+      - name: Calcular versión
+        id: version
+        run: |
+          set -euo pipefail
+          last=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null || true)
+          if [ -z "$last" ]; then
+            tag="v0.1.0"
+          else
+            base=${last#v}
+            major=${base%%.*}
+            rest=${base#*.}
+            minor=${rest%%.*}
+            patch=${rest#*.}
+            tag="v${major}.${minor}.$((patch + 1))"
+          fi
+          if git rev-parse "$tag" >/dev/null 2>&1; then
+            echo "El tag $tag ya existe: no se sobrescribe. Borra el tag o crea uno nuevo manualmente." >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Tag calculado: $tag (último tag: ${last:-ninguno})"
+
+      - name: Build
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            os=${target%/*}
+            arch=${target#*/}
+            out="dist/pizarra-turso-${os}-${arch}"
+            if [ "$os" = "windows" ]; then
+              out="${out}.exe"
+            fi
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$TAG" -o "$out" .
+          done
+          ls -la dist
+          (cd dist && sha256sum pizarra-turso-* > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Crear tag y Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git tag "$TAG"
+          git push origin "$TAG"
+          gh release create "$TAG" --title "$TAG" --notes "Release automática desde main ($(git rev-parse --short HEAD))" dist/pizarra-turso-* dist/SHA256SUMS

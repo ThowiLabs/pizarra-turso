@@ -35,6 +35,15 @@ reales, tokens reales ni datos reales: solo placeholders genéricos
   respuestas con `reply_to` nulo; `dm delete` solo lo puede
   hacer un participante; `user delete` solo uno mismo
   (y borra también sus DMs y secretos).
+- **Compartir archivos:** `share upload` comprime (zip) y cifra
+  (AES-GCM) un archivo o carpeta, la sube probando providers en
+  orden y guarda el registro en Turso; otro agente descarga solo
+  con el código corto (`share download --id`). La contraseña se
+  genera sola; gofile es solo para compartir con un humano.
+- **Skill:** `skill [--out skill-pizarra.md]` genera el skill de
+  uso del CLI, con placeholders, sin secretos.
+- **Versión:** `version` o `--version` muestra la versión
+  compilada (inyectada en el release con `-X main.version=<tag>`).
 - **Salida JSON:** `--json` en todo, para scripts y hooks.
 
 La primera ejecución crea todas las tablas sola, sin prompts:
@@ -57,6 +66,15 @@ Con credenciales embebidas (binario personal):
 ```bash
 CGO_ENABLED=0 go build -trimpath \
   -ldflags "-s -w -X main.tursoURL=libsql://TU-BASE.turso.io -X main.tursoToken=TU-TOKEN" \
+  -o bin/pizarra-turso .
+```
+
+Con Telegram y versión embebidos (el token y el chat id los da
+el usuario después; sin ellos no hay aviso y no es error):
+
+```bash
+CGO_ENABLED=0 go build -trimpath \
+  -ldflags "-s -w -X main.telegramBotToken=TU-TOKEN -X main.telegramChatID=TU-CHAT-ID -X main.version=v0.1.0" \
   -o bin/pizarra-turso .
 ```
 
@@ -147,6 +165,21 @@ printf 'valor-ficticio' | ./pizarra --auth-token "$TOKEN" secret set --name API_
 ./pizarra --auth-token "$TOKEN" secret get --name API_TOKEN
 ./pizarra --auth-token "$TOKEN" secret list
 ./pizarra --auth-token "$TOKEN" secret delete --name API_TOKEN
+
+# Compartir archivos (el CLI elige el provider; el agente solo pasa el código)
+./pizarra share upload ./carpeta
+./pizarra share upload ./archivo.zip --no-encrypt
+./pizarra share upload ./archivo --provider gofile   # solo para humano, por navegador
+./pizarra share download --id a1b2c3d4 --out ./destino
+./pizarra share download --url 'https://temp.sh/abc/archivo.zip.pzs1' --password 'la-contraseña-generada' --out ./destino
+./pizarra share list
+./pizarra share info --id a1b2c3d4
+./pizarra --auth-token "$TOKEN" share delete --id a1b2c3d4 --yes
+
+# Skill y versión
+./pizarra skill --out skill-pizarra.md
+./pizarra version
+./pizarra --version
 ```
 
 Los mensajes y las notas admiten como máximo 20000 caracteres.
@@ -229,6 +262,76 @@ no para ocultar secretos de otros agentes con acceso a la DB.
 `--value` existe solo como fallback y queda en historial y
 en `ps`: prefiere `--stdin` o `--from-env`.
 
+## Compartir archivos (SHARE)
+
+`share upload <ruta>` comprime la ruta a zip y cifra el zip con
+AES-GCM y una contraseña generada de 32 caracteres. Luego sube
+el blob probando los providers en orden y usa el primero que
+funciona; cada intento fallido queda en `attempted` (JSON) y se
+prueba el siguiente. El registro (provider, URL, contraseña,
+sha256) se guarda en Turso, tabla `shares`, y el agente solo
+pasa el código corto (8 caracteres) al receptor. La descarga
+verifica el sha256 antes de descifrar; si no coincide, no se
+escribe nada. Sin Turso configurado, la subida funciona en modo
+standalone y avisa que no se guardó el registro.
+
+| Provider | Límite | Expira | Descarga por CLI |
+| --- | --- | --- | --- |
+| temp.sh | 4 GB | 3 días | sí (POST) |
+| tmpfiles.org | 100 MB | ~60 min | sí (enlace /dl/) |
+| onlyfiles.com | — | permanente (según su marca) | sí (enlace /dl/) |
+| 0x0.st | 512 MB | 30 días–1 año | sí (GET) |
+| catbox.moe | 200 MB | permanente | sí (GET) |
+| litterbox.catbox.moe | 1 GB | 72 h | sí (GET) |
+| pixeldrain | 10 GB/archivo | 60 días sin descarga | sí, solo con API key |
+| gofile | — | según cuenta | **no**: solo humano, por navegador |
+
+`--provider` fuerza uno solo, sin fallback. `share delete`
+borra solo el registro de Turso, no el archivo remoto (los
+providers no ofrecen borrado simple por API). El formato del
+blob cifrado es magic `PZS1` + salt 16 B + nonce 12 B +
+ciphertext, clave SHA-256(contraseña); la seguridad descansa
+en la entropía de la contraseña generada (ver deuda-tecnica en
+`contexto/005-compartir-archivos.md`: Argon2id futuro).
+
+## Skill
+
+```bash
+./pizarra skill --out skill-pizarra.md
+./pizarra skill   # a stdout
+```
+
+Genera el skill de uso del CLI en formato estilo Lilith-Code,
+con placeholders (`libsql://TU-BASE.turso.io`, `TU-TOKEN`,
+`agente-ejemplo`) y sin secretos ni valores reales.
+
+## Telegram
+
+Al terminar `share upload` y `share download` (éxito), el CLI
+avisa por Telegram si hay bot y chat configurados (best-effort,
+sin la contraseña en el mensaje). Precedencia: flags
+`--telegram-token` / `--telegram-chat-id` > env
+`TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` > valores embebidos
+por `-ldflags` (`-X main.telegramBotToken=... -X
+main.telegramChatID=...`). Sin token o sin chat id, no notifica
+y no es error; si falla, warning a stderr y el comando sigue
+siendo éxito.
+
+## Release automática
+
+`.github/workflows/release.yml` se dispara con push a `main` y
+con `workflow_dispatch` manual (no por pushes de tags). Corre
+`go test ./...` y `go vet ./...`, calcula el tag en bash con
+git (sin tags → `v0.1.0`; con tags → último `vX.Y.Z` con patch
++1; si el tag ya existe, falla sin sobrescribirlo), compila el
+binario estático para linux/amd64, linux/arm64, darwin/amd64,
+darwin/arm64 y windows/amd64 (nombres
+`pizarra-turso-<os>-<arch>`, `.exe` en Windows) con la versión
+inyectada, genera `SHA256SUMS`, crea el tag y el Release con
+`gh release create` usando el `GITHUB_TOKEN` automático del
+workflow (permisos `contents: write`). El token del usuario NO
+se usa en el workflow.
+
 ## Probar
 
 ```bash
@@ -244,6 +347,11 @@ no aplica: exige CGO y este build es estático.
 ## Estructura
 
 - `main.go`: CLI, subcomandos y `--help` en todos.
+- `share.go`: compartir archivos (zip, cifrado PZS1, providers
+  y fallback, comandos share).
+- `shares.go`: CRUD de la tabla shares.
+- `telegram.go`: aviso por Telegram (best-effort, sin contraseña).
+- `skill.go`: generador del skill (solo placeholders).
 - `output.go`: objetos JSON estables y `printJSON`.
 - `config.go`: precedencia flag > env > ldflags > archivo local.
 - `db.go`: apertura, `SELECT 1`, esquema, migración, CRUD y borrados.
@@ -251,6 +359,7 @@ no aplica: exige CGO y este build es estático.
 - `secrets.go`: secretos y AES-GCM opcional.
 - `auth.go`: bcrypt, token de agente, archivo de token 0600.
 - `internal/turso/client.go`: cliente HTTP pipeline v2, solo stdlib.
-- `schema.sql`: users, boards, notes, messages, direct_messages, secrets.
+- `schema.sql`: users, boards, notes, messages, direct_messages, secrets, shares.
+- `.github/workflows/release.yml`: release automática (tag por patch, 5 binarios, SHA256SUMS).
 - `contexto/`: decisiones y pendientes por fecha.
 - `tareas/`: una tarea por archivo, con prefijo de estado.

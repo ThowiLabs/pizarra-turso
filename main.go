@@ -9,10 +9,14 @@
 // Uso: pizarra [--json] [--url <url>] [--token <token>]
 //        [--auth-token <token>] [--token-file <ruta>]
 //        [--secrets-key <clave>] <comando> [flags]
-// Comandos: register, login, board, note, chat, dm, secret.
-// Cada subcomando admite -h/--help y los flags comunes.
+// Comandos: register, login, board, note, chat, dm, secret, share,
+// skill, version. Cada subcomando admite -h/--help y los flags comunes.
 // Con --json, stdout es JSON válido y los errores van a stderr
 // como {"error": "..."} con exit 1.
+//
+// La versión se inyecta en compilación con
+// -ldflags "-X main.version=<tag>" (el workflow de release lo
+// hace solo); sin inyectar, es "dev".
 
 package main
 
@@ -25,6 +29,10 @@ import (
 	"os"
 	"strings"
 )
+
+// version es la versión compilada. "dev" por defecto; el
+// workflow de release la inyecta con -ldflags "-X main.version=<tag>".
+var version = "dev"
 
 // allOpts lleva todos los flags comunes, globales o de subcomando.
 type allOpts struct {
@@ -51,6 +59,10 @@ func run(ctx context.Context, args []string) error {
 	jsonOutput = false
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		printUsage(os.Stdout)
+		return nil
+	}
+	if len(args) > 0 && (args[0] == "--version" || args[0] == "-v") {
+		fmt.Fprintln(os.Stdout, version)
 		return nil
 	}
 	global := flag.NewFlagSet("pizarra", flag.ContinueOnError)
@@ -87,6 +99,13 @@ func run(ctx context.Context, args []string) error {
 		return cmdDM(ctx, g, rest[1:])
 	case "secret":
 		return cmdSecret(ctx, g, rest[1:])
+	case "share":
+		return cmdShare(ctx, g, rest[1:])
+	case "skill":
+		return cmdSkill(g, rest[1:])
+	case "version":
+		fmt.Fprintln(os.Stdout, version)
+		return nil
 	default:
 		return fmt.Errorf("comando desconocido %q (usa --help)", rest[0])
 	}
@@ -98,22 +117,32 @@ func printUsage(w *os.File) {
 	fmt.Fprintln(w, "Uso: pizarra [--json] [--url <url>] [--token <token>] [--auth-token <token>] [--token-file <ruta>] [--secrets-key <clave>] <comando> [flags]")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Comandos:")
-	fmt.Fprintln(w, "  register  Registrar un usuario/agente")
-	fmt.Fprintln(w, "  login     Comprobar credenciales y mostrar el token")
-	fmt.Fprintln(w, "  user      Borrar un usuario (delete, solo uno mismo)")
+	fmt.Fprintln(w, "  register  Registrar un usuario/agente (genera su token, se muestra una vez)")
+	fmt.Fprintln(w, "  login     Comprobar credenciales y mostrar el token del agente")
+	fmt.Fprintln(w, "  user      Borrar un usuario (delete, solo uno mismo, con --auth-token y --yes)")
 	fmt.Fprintln(w, "  board     Gestionar tableros (list, create, rename, delete)")
-	fmt.Fprintln(w, "  note      Gestionar notas (add, list, delete)")
-	fmt.Fprintln(w, "  chat      Gestionar mensajes (send, list, delete; global o por pizarra)")
-	fmt.Fprintln(w, "  dm        Mensajes directos (send, inbox, list, read, delete)")
-	fmt.Fprintln(w, "  secret    Secretos entre agentes (set, get, list, delete)")
+	fmt.Fprintln(w, "  note      Gestionar notas de un tablero (add, list, delete)")
+	fmt.Fprintln(w, "  chat      Gestionar mensajes (send, list, delete; global o por pizarra, con referencias a nota)")
+	fmt.Fprintln(w, "  dm        Mensajes directos entre agentes (send, inbox, list, read, delete; exige --auth-token)")
+	fmt.Fprintln(w, "  secret    Secretos compartidos entre agentes (set, get, list, delete; exige --auth-token)")
+	fmt.Fprintln(w, "  share     Compartir archivos: comprime, cifra y sube con fallback entre providers (upload, download, list, info, delete)")
+	fmt.Fprintln(w, "  skill     Generar el skill de uso del CLI (skill-pizarra.md, con placeholders, sin secretos)")
+	fmt.Fprintln(w, "  version   Mostrar la versión compilada (también --version o -v)")
+	fmt.Fprintln(w, "  help      Mostrar esta ayuda (igual que --help, -h o sin argumentos)")
 	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Cada comando admite -h / --help con su uso y sus flags.")
 	fmt.Fprintln(w, "Los borrados exigen --auth-token y --yes como confirmación")
 	fmt.Fprintln(w, "explícita, y devuelven {\"deleted\": true, \"id\": ...} con --json.")
+	fmt.Fprintln(w, "share upload genera la contraseña del zip y el código corto;")
+	fmt.Fprintln(w, "share download solo necesita el código (o la URL con --url).")
+	fmt.Fprintln(w, "gofile es solo para compartir con un humano (--provider gofile).")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Conexión (en orden): flags --url/--token, variables")
 	fmt.Fprintln(w, "TURSO_DATABASE_URL y TURSO_AUTH_TOKEN, valores embebidos por")
 	fmt.Fprintln(w, "-ldflags, o archivo local file:./pizarra.db.")
-	fmt.Fprintln(w, "Cada comando admite -h / --help y los flags comunes.")
+	fmt.Fprintln(w, "Telegram (aviso al terminar share upload/download, best-effort,")
+	fmt.Fprintln(w, "sin la contraseña): flags --telegram-token/--telegram-chat-id,")
+	fmt.Fprintln(w, "env TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID, o valores embebidos.")
 	fmt.Fprintln(w, "Con --json, stdout es JSON válido; sin --json, salida humana.")
 }
 
@@ -131,6 +160,17 @@ func helpFlag(fs *flag.FlagSet, args []string) (bool, error) {
 func addCommonFlags(fs *flag.FlagSet) (url, token, authToken, tokenFile, secretsKey *string, jsonFlag *bool) {
 	url = fs.String("url", "", "URL de Turso (libsql://...), sobreescribe env y valores embebidos")
 	token = fs.String("token", "", "token de Turso, sobreescribe env y valores embebidos")
+	authToken = fs.String("auth-token", "", "token de agente, sobreescribe env y archivo")
+	tokenFile = fs.String("token-file", "", "ruta del archivo con el token de agente (permiso 0600)")
+	secretsKey = fs.String("secrets-key", "", "clave para cifrar/descifrar secretos (o env PIZARRA_SECRETS_KEY)")
+	jsonFlag = fs.Bool("json", false, "salida JSON en stdout, sin texto humano")
+	return
+}
+
+// addCommonFlagsNoURL añade los flags comunes salvo --url y --token.
+// Lo usa share download, que ya usa --url para la URL del archivo:
+// la URL de Turso llega por flags globales, env o ldflags.
+func addCommonFlagsNoURL(fs *flag.FlagSet) (authToken, tokenFile, secretsKey *string, jsonFlag *bool) {
 	authToken = fs.String("auth-token", "", "token de agente, sobreescribe env y archivo")
 	tokenFile = fs.String("token-file", "", "ruta del archivo con el token de agente (permiso 0600)")
 	secretsKey = fs.String("secrets-key", "", "clave para cifrar/descifrar secretos (o env PIZARRA_SECRETS_KEY)")

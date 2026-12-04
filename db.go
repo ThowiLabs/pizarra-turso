@@ -150,6 +150,7 @@ var requiredColumns = map[string][]string{
 	"messages":        {"id", "board_id", "author", "body", "note_id", "note_board", "reply_to", "created_at"},
 	"direct_messages": {"id", "sender_id", "recipient_id", "body", "note_id", "reply_to", "created_at", "read_at"},
 	"secrets":         {"id", "name", "value", "owner_id", "created_at", "updated_at"},
+	"shares":          {"id", "code", "provider", "url", "file_id", "file_name", "size_bytes", "password", "sha256", "created_at"},
 }
 
 // EnsureColumns comprueba con pragma_table_info que cada tabla

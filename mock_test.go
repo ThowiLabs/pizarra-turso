@@ -65,6 +65,19 @@ type mockSecret struct {
 	ownerID int64
 }
 
+type mockShare struct {
+	id        int64
+	code      string
+	provider  string
+	url       string
+	fileID    string
+	fileName  string
+	sizeBytes int64
+	password  string
+	sha256    string
+	createdAt string
+}
+
 type mockDB struct {
 	mu                 sync.Mutex
 	users              map[int64]*mockUser
@@ -76,12 +89,14 @@ type mockDB struct {
 	messages           map[int64]*mockMessage
 	dms                map[int64]*mockDM
 	secrets            map[string]*mockSecret
+	shares             map[string]*mockShare
 	nextUser           int64
 	nextBoard          int64
 	nextNote           int64
 	nextMessage        int64
 	nextDM             int64
 	nextSecret         int64
+	nextShare          int64
 	oldMessagesNotNull bool
 }
 
@@ -96,7 +111,8 @@ func newMockDB() *mockDB {
 		messages:     map[int64]*mockMessage{},
 		dms:          map[int64]*mockDM{},
 		secrets:      map[string]*mockSecret{},
-		nextUser:     1, nextBoard: 1, nextNote: 1, nextMessage: 1, nextDM: 1, nextSecret: 1,
+		shares:       map[string]*mockShare{},
+		nextUser:     1, nextBoard: 1, nextNote: 1, nextMessage: 1, nextDM: 1, nextSecret: 1, nextShare: 1,
 	}
 }
 
@@ -254,6 +270,7 @@ func (m *mockDB) pragmaRows(table string) [][]mockCell {
 		"messages":        {{"id", "0"}, {"board_id", "0"}, {"author", "1"}, {"body", "1"}, {"note_id", "0"}, {"note_board", "0"}, {"reply_to", "0"}, {"created_at", "1"}},
 		"direct_messages": {{"id", "0"}, {"sender_id", "1"}, {"recipient_id", "1"}, {"body", "1"}, {"note_id", "0"}, {"reply_to", "0"}, {"created_at", "1"}, {"read_at", "0"}},
 		"secrets":         {{"id", "0"}, {"name", "1"}, {"value", "1"}, {"owner_id", "0"}, {"created_at", "1"}, {"updated_at", "0"}},
+		"shares":          {{"id", "0"}, {"code", "1"}, {"provider", "1"}, {"url", "1"}, {"file_id", "0"}, {"file_name", "1"}, {"size_bytes", "1"}, {"password", "1"}, {"sha256", "1"}, {"created_at", "1"}},
 	}
 	list, ok := cols[table]
 	if !ok {
@@ -750,6 +767,49 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 			rows = append(rows, []mockCell{intCell(s.id), strCell(s.name), intCell(s.ownerID), strCell("2026-12-04 00:00:00"), strCell("2026-12-04 00:00:00")})
 		}
 		return m.buildResponse([]string{"id", "name", "owner_id", "created_at", "updated_at"}, rows, 0, 0, "")
+	}
+
+	// --- shares ---
+	shareCols := []string{"id", "code", "provider", "url", "file_id", "file_name", "size_bytes", "password", "sha256", "created_at"}
+	shareRow := func(s *mockShare) []mockCell {
+		return []mockCell{intCell(s.id), strCell(s.code), strCell(s.provider), strCell(s.url), strCell(s.fileID), strCell(s.fileName), intCell(s.sizeBytes), strCell(s.password), strCell(s.sha256), strCell(s.createdAt)}
+	}
+	if strings.HasPrefix(sql, "INSERT INTO shares") {
+		code := argStr(vals, isNull, 0)
+		if _, ok := m.shares[code]; ok {
+			return m.errResponse("UNIQUE constraint failed: shares.code")
+		}
+		size, _ := argInt(vals, isNull, 5)
+		id := m.nextShare
+		m.nextShare++
+		m.shares[code] = &mockShare{id: id, code: code, provider: argStr(vals, isNull, 1), url: argStr(vals, isNull, 2), fileID: argStr(vals, isNull, 3), fileName: argStr(vals, isNull, 4), sizeBytes: size, password: argStr(vals, isNull, 6), sha256: argStr(vals, isNull, 7), createdAt: "2026-12-04 00:00:00"}
+		return m.buildResponse(nil, nil, 1, id, "")
+	}
+	if strings.HasPrefix(sql, "SELECT") && strings.Contains(sql, "FROM shares WHERE code = ?") {
+		if s, ok := m.shares[argStr(vals, isNull, 0)]; ok {
+			return m.buildResponse(shareCols, [][]mockCell{shareRow(s)}, 0, 0, "")
+		}
+		return m.buildResponse(shareCols, nil, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "SELECT") && strings.Contains(sql, "FROM shares ORDER BY id") {
+		codes := []string{}
+		for c := range m.shares {
+			codes = append(codes, c)
+		}
+		sort.Slice(codes, func(i, j int) bool { return m.shares[codes[i]].id < m.shares[codes[j]].id })
+		rows := [][]mockCell{}
+		for _, c := range codes {
+			rows = append(rows, shareRow(m.shares[c]))
+		}
+		return m.buildResponse(shareCols, rows, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "DELETE FROM shares WHERE code = ?") {
+		code := argStr(vals, isNull, 0)
+		if _, ok := m.shares[code]; ok {
+			delete(m.shares, code)
+			return m.buildResponse(nil, nil, 1, 0, "")
+		}
+		return m.buildResponse(nil, nil, 0, 0, "")
 	}
 
 	return m.errResponse(fmt.Sprintf("mock: sentencia no soportada: %s", sql))

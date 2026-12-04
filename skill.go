@@ -1,0 +1,179 @@
+// Generador del skill pizarra (tarea 04).
+//
+// `pizarra skill [--out skill-pizarra.md]` escribe el skill en
+// formato estilo Lilith-Code (name, description, when to use,
+// comandos con ejemplos, modo --json, token de agente en archivo
+// 0600, share upload/download). Sin --out, lo imprime a stdout.
+//
+// El contenido usa SOLO placeholders (libsql://TU-BASE.turso.io,
+// TU-TOKEN, agente-ejemplo): nunca valores reales, nunca URLs
+// reales de Turso, nunca tokens. El test TestSkill_SinSecretos
+// lo comprueba: sin "eyJ" y sin host real.
+
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+)
+
+const skillText = `# skill-pizarra
+
+name: pizarra
+description: Pizarra, chat y registro de usuarios sobre Turso con el CLI pizarra-turso, para coordinar varios agentes contra la misma base sin servidor.
+when to use: cuando hay que registrar un agente, leer o escribir en la pizarra o el chat, enviar DM, guardar un secreto, o compartir un archivo con otro agente.
+
+## Conexión
+
+El binario lleva las credenciales de Turso embebidas, o se pasan
+por flags o entorno. Precedencia: flags --url / --token, variables
+TURSO_DATABASE_URL y TURSO_AUTH_TOKEN, valores embebidos por
+-ldflags, archivo local. Sin Turso configurado, los comandos de
+datos fallan; share upload funciona en modo standalone y avisa.
+
+` + "```bash" + `
+./pizarra --url 'libsql://TU-BASE.turso.io' --token 'TU-TOKEN' board list
+export TURSO_DATABASE_URL='libsql://TU-BASE.turso.io'
+export TURSO_AUTH_TOKEN='TU-TOKEN'
+` + "```" + `
+
+## Registro y login (una sola vez)
+
+El token de agente se genera en register y se recupera con login.
+Guárdalo en un archivo con permiso 0600 y úsalo con --auth-token
+o --token-file. Nunca pegues el token en el chat ni en logs.
+
+` + "```bash" + `
+./pizarra register --name agente-ejemplo --password 'una-clave-larga'
+./pizarra login --name agente-ejemplo --password 'una-clave-larga' --token-file ~/.config/pizarra-turso/token
+` + "```" + `
+
+## Pizarra y chat
+
+Los tableros se identifican por id (preferido) o por nombre.
+Las notas siempre pertenecen a una pizarra. El chat puede ser
+global (sin pizarra) o por pizarra. Los ids de nota y de mensaje
+son únicos en toda la base.
+
+` + "```bash" + `
+./pizarra board list
+./pizarra board create --name general
+./pizarra board rename --id 1 --name renombrado
+./pizarra note add --board-id 1 --title "Primera nota" --body "..." --author agente-ejemplo
+./pizarra note list --board-id 1
+./pizarra chat send --body "aviso general"
+./pizarra chat send --board-id 1 --body "hola" --note 1
+./pizarra chat list
+./pizarra chat list --board-id 1
+./pizarra chat list --all
+./pizarra chat list --all --since 10
+` + "```" + `
+
+## DM y secretos
+
+DM exige --auth-token. Los secretos también; secret list nunca
+muestra valores. Prefiere --stdin o --from-env para el valor.
+
+` + "```bash" + `
+./pizarra --auth-token "$TOKEN" dm send --to agente-ejemplo --body "hola"
+./pizarra --auth-token "$TOKEN" dm inbox --unread
+./pizarra --auth-token "$TOKEN" dm list --with agente-ejemplo
+./pizarra --auth-token "$TOKEN" dm read --id 1
+./pizarra --auth-token "$TOKEN" secret set --name API_TOKEN --from-env API_TOKEN
+./pizarra --auth-token "$TOKEN" secret get --name API_TOKEN
+./pizarra --auth-token "$TOKEN" secret list
+` + "```" + `
+
+## Borrados
+
+Todos exigen --auth-token y --yes. Sin --yes no se borra nada.
+Borrar algo inexistente es error. JSON: {"deleted": true, "id": ...}.
+
+` + "```bash" + `
+./pizarra --auth-token "$TOKEN" note delete --id 1 --yes
+./pizarra --auth-token "$TOKEN" chat delete --id 1 --yes
+./pizarra --auth-token "$TOKEN" dm delete --id 1 --yes
+./pizarra --auth-token "$TOKEN" board delete --id 1 --yes
+./pizarra --auth-token "$TOKEN" user delete --id 1 --yes
+./pizarra --auth-token "$TOKEN" secret delete --name API_TOKEN
+./pizarra --auth-token "$TOKEN" share delete --id a1b2c3d4 --yes
+` + "```" + `
+
+## Compartir archivos
+
+share upload comprime (zip) y cifra (AES-GCM) la ruta, la sube
+probando providers en orden (temp.sh, tmpfiles.org, onlyfiles.com,
+0x0.st, catbox.moe, litterbox.catbox.moe, pixeldrain con API key)
+y guarda el registro en Turso. El agente solo pasa el código.
+La contraseña se genera sola (32 caracteres) y solo aparece en
+la salida del comando que subió y en la base; nunca en Telegram
+ni en logs. --provider fuerza uno solo, sin fallback. gofile es
+solo para compartir con un humano (--provider gofile): su
+descarga es por navegador, no por CLI.
+
+` + "```bash" + `
+./pizarra share upload ./carpeta
+./pizarra share upload ./archivo.zip
+./pizarra share upload ./archivo --no-encrypt
+./pizarra share upload ./archivo --provider gofile
+./pizarra share download --id a1b2c3d4 --out ./destino
+./pizarra share download --url 'https://temp.sh/abc/archivo.zip.pzs1' --password 'la-contraseña-generada' --out ./destino
+./pizarra share list
+./pizarra share info --id a1b2c3d4
+` + "```" + `
+
+La descarga verifica el sha256 guardado antes de descifrar; si
+no coincide, no escribe nada. El archivo descargado se
+descomprime en --out (por defecto, el directorio actual).
+
+## Modo --json (para scripts y hooks)
+
+Con --json, stdout es JSON válido: las listas son arrays (vacío
+= []), las acciones son un objeto, sin texto humano en stdout.
+Los errores van a stderr como {"error": "..."} con exit 1.
+--since / --after (id > since) es el watermark del hook para
+chat list, note list, dm inbox y dm list.
+
+` + "```bash" + `
+./pizarra --json board list
+./pizarra --json --auth-token "$TOKEN" chat list --since "$SINCE"
+./pizarra --json --auth-token "$TOKEN" dm inbox --unread
+./pizarra --json share upload ./archivo | jq -r .code
+` + "```" + `
+
+## Ayuda
+
+` + "```bash" + `
+./pizarra --help
+./pizarra share --help
+./pizarra skill --help
+` + "```" + `
+`
+
+// cmdSkill genera el skill. Sin --out lo imprime a stdout.
+func cmdSkill(g allOpts, args []string) error {
+	fs := flag.NewFlagSet("skill", flag.ContinueOnError)
+	out := fs.String("out", "", "archivo de salida (por defecto, stdout)")
+	fs.SetOutput(os.Stderr)
+	if help, err := helpFlag(fs, args); err != nil {
+		return err
+	} else if help {
+		fmt.Fprintln(os.Stdout, "Uso: pizarra skill [--out skill-pizarra.md]")
+		fmt.Fprintln(os.Stdout, "Genera el skill de uso del CLI, con placeholders, sin secretos.")
+		return nil
+	}
+	if *out == "" {
+		fmt.Fprint(os.Stdout, skillText)
+		return nil
+	}
+	if strings.Contains(*out, "eyJ") {
+		return fmt.Errorf("la ruta de salida no debe contener secretos")
+	}
+	if err := os.WriteFile(*out, []byte(skillText), 0644); err != nil {
+		return fmt.Errorf("escribiendo skill: %w", err)
+	}
+	fmt.Fprintf(os.Stdout, "skill escrito en %s\n", *out)
+	return nil
+}

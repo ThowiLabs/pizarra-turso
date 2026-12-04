@@ -68,6 +68,32 @@ CREATE TABLE IF NOT EXISTS secrets (
     updated_at TEXT
 );
 
+-- shares: registros de archivos compartidos (tarea 04). El código
+-- corto (8 caracteres) es lo que pasa un agente a otro; la URL real
+-- del provider y la contraseña del zip viven aquí. Como las
+-- pizarras y los secretos, shares es compartida: cualquier agente
+-- registrado puede leer un registro por código y descargar el
+-- archivo con su contraseña. La contraseña se guarda en claro en
+-- la base porque es lo que permite descargar sin que el remitente
+-- la reenvíe por otro canal; quien tiene el token de Turso ya puede
+-- leerla por SQL, igual que los secretos sin cifrar. El archivo
+-- remoto en sí va cifrado con esa contraseña (AES-GCM), así que sin
+-- ella el contenido no se puede leer aunque se tenga la URL.
+CREATE TABLE IF NOT EXISTS shares (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    code       TEXT NOT NULL UNIQUE,
+    provider   TEXT NOT NULL,
+    url        TEXT NOT NULL,
+    file_id    TEXT NOT NULL DEFAULT '',
+    file_name  TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    password   TEXT NOT NULL DEFAULT '',
+    sha256     TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_shares_code ON shares (code);
+
 CREATE INDEX IF NOT EXISTS idx_notes_board_created ON notes (board_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_board_created ON messages (board_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_note ON messages (note_id);

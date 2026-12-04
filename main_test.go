@@ -854,3 +854,26 @@ func TestDelete_DM_YUsuario(t *testing.T) {
 		t.Error("tras borrar A, su login debe fallar")
 	}
 }
+
+func TestVersion_ComandoYFlag(t *testing.T) {
+	old := version
+	version = "v0.0.0-test"
+	t.Cleanup(func() { version = old })
+	for _, args := range [][]string{{"version"}, {"--version"}, {"-v"}} {
+		out, err := captureRun(t, args)
+		if err != nil {
+			t.Fatalf("version %v: %v", args, err)
+		}
+		if strings.TrimSpace(out) != "v0.0.0-test" {
+			t.Errorf("version %v: se esperaba v0.0.0-test, got %q", args, out)
+		}
+	}
+	// La ayuda menciona version.
+	out, err := captureRun(t, []string{"--help"})
+	if err != nil {
+		t.Fatalf("--help: %v", err)
+	}
+	if !strings.Contains(out, "version") {
+		t.Error("la ayuda debe mencionar version")
+	}
+}
