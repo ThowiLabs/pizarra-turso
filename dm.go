@@ -264,6 +264,20 @@ func (db *DB) DeleteDM(ctx context.Context, id, userID int64) (bool, error) {
 	return res.Affected > 0, nil
 }
 
+// ClearConversation vacía la conversación entre dos usuarios
+// (ambos sentidos) y devuelve cuántos DMs borró. El llamador
+// ya es uno de los dos (su token lo prueba); el otro debe
+// existir, lo comprueba el CLI antes de llamar. Las respuestas
+// no dejan huérfanos: una respuesta solo puede apuntar a un DM
+// de la misma conversación (lo valida SendDM).
+func (db *DB) ClearConversation(ctx context.Context, me, other User) (int64, error) {
+	res, err := db.client.Execute(ctx, "DELETE FROM direct_messages WHERE ((sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?))", me.ID, other.ID, other.ID, me.ID)
+	if err != nil {
+		return 0, err
+	}
+	return res.Affected, nil
+}
+
 func (db *DB) fillDMNames(ctx context.Context, dm DirectMessage) (DirectMessage, error) {
 	if s, found, err := db.FindUserByID(ctx, dm.SenderID); err != nil {
 		return DirectMessage{}, err

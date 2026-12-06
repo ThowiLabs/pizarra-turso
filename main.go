@@ -121,11 +121,11 @@ func printUsage(w *os.File) {
 	fmt.Fprintln(w, "Comandos:")
 	fmt.Fprintln(w, "  register  Registrar un usuario/agente (genera su token, se muestra una vez)")
 	fmt.Fprintln(w, "  login     Comprobar credenciales y mostrar el token del agente")
-	fmt.Fprintln(w, "  user      Borrar un usuario (delete, solo uno mismo, con --auth-token y --yes)")
+	fmt.Fprintln(w, "  user      Perfil y borrado de usuario (profile, avatar, delete; avatar y delete solo uno mismo, con --auth-token)")
 	fmt.Fprintln(w, "  board     Gestionar tableros (list, create, rename, delete)")
 	fmt.Fprintln(w, "  note      Gestionar notas (add, list, get, edit, search, history, restore, checkout, checkin, diff, status, delete; list sin --fields all no trae cuerpos)")
-	fmt.Fprintln(w, "  chat      Gestionar mensajes (send, list, delete; global o por pizarra, con referencias a nota)")
-	fmt.Fprintln(w, "  dm        Mensajes directos entre agentes (send, inbox, list, read, delete; exige --auth-token)")
+	fmt.Fprintln(w, "  chat      Gestionar mensajes (send, list, delete, clear; global o por pizarra, con referencias a nota)")
+	fmt.Fprintln(w, "  dm        Mensajes directos entre agentes (send, inbox, list, read, delete, clear; exige --auth-token)")
 	fmt.Fprintln(w, "  secret    Secretos compartidos entre agentes (set, get, list, delete; exige --auth-token)")
 	fmt.Fprintln(w, "  share     Compartir archivos: comprime, cifra y sube con fallback entre providers (upload, download, list, info, delete)")
 	fmt.Fprintln(w, "  skill     Generar el skill de uso del CLI (skill-pizarra.md, con placeholders, sin secretos)")
@@ -405,21 +405,39 @@ func cmdLogin(ctx context.Context, g allOpts, args []string) error {
 // nombre del autor como texto.
 func cmdUser(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra user <delete> [flags]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra user <profile|avatar|delete> [flags]")
+		fmt.Fprintln(os.Stdout, "  user profile --id <id> [--with-avatar] [--out <foto>]  (o --name <nombre>)")
+		fmt.Fprintln(os.Stdout, "  user avatar --file <foto>  (solo tu foto, con --auth-token)")
+		fmt.Fprintln(os.Stdout, "  user avatar --remove --yes  (quita tu foto)")
 		fmt.Fprintln(os.Stdout, "  user delete --id <id> --yes  (o --name <nombre>)")
-		fmt.Fprintln(os.Stdout, "Solo puedes borrar tu propio usuario (con --auth-token).")
+		fmt.Fprintln(os.Stdout, "Solo puedes borrar tu propio usuario y poner tu propia foto (con --auth-token).")
 		return nil
 	}
-	if args[0] != "delete" {
+	switch args[0] {
+	case "delete":
+		return cmdUserDelete(ctx, g, args[1:])
+	case "profile":
+		return cmdUserProfile(ctx, g, args[1:])
+	case "avatar":
+		return cmdUserAvatar(ctx, g, args[1:])
+	default:
 		return fmt.Errorf("subcomando de user desconocido %q (usa: pizarra user --help)", args[0])
 	}
+}
+
+// cmdUserDelete borra un usuario. Solo uno mismo: el token de
+// agente debe ser del usuario que se borra; borrar a otro agente
+// está prohibido. Al borrarlo se borran también sus DMs y sus
+// secretos (ver DeleteUser); sus mensajes de chat conservan el
+// nombre del autor como texto.
+func cmdUserDelete(ctx context.Context, g allOpts, args []string) error {
 	fs := flag.NewFlagSet("user delete", flag.ContinueOnError)
 	id := fs.Int64("id", 0, "id del usuario (preferido)")
 	name := fs.String("name", "", "nombre del usuario")
 	yes := fs.Bool("yes", false, "confirmar el borrado")
 	fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
 	fs.SetOutput(os.Stderr)
-	if help, err := helpFlag(fs, args[1:]); err != nil {
+	if help, err := helpFlag(fs, args); err != nil {
 		return err
 	} else if help {
 		fmt.Fprintln(os.Stdout, "Uso: pizarra user delete --id <id> --yes  (o --name <nombre>)")
@@ -473,6 +491,161 @@ func cmdUser(ctx context.Context, g allOpts, args []string) error {
 		return printJSON(deleteOut{Deleted: true, ID: target.ID})
 	}
 	fmt.Fprintf(os.Stdout, "usuario %d eliminado\n", target.ID)
+	return nil
+}
+
+// cmdUserProfile muestra el perfil público de un usuario: id,
+// nombre, fecha y si tiene foto (formato y tamaño original).
+// Sin --with-avatar no devuelve el base64, para no volcarlo en
+// cada consulta. Con --with-avatar lo incluye en JSON; con
+// --out <ruta> escribe la foto descomprimida en ese archivo.
+func cmdUserProfile(ctx context.Context, g allOpts, args []string) error {
+	fs := flag.NewFlagSet("user profile", flag.ContinueOnError)
+	id := fs.Int64("id", 0, "id del usuario (preferido)")
+	name := fs.String("name", "", "nombre del usuario")
+	withAvatar := fs.Bool("with-avatar", false, "incluir el avatar gz64 en la salida JSON")
+	out := fs.String("out", "", "archivo donde escribir la foto descomprimida (implica --with-avatar)")
+	fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+	fs.SetOutput(os.Stderr)
+	if help, err := helpFlag(fs, args); err != nil {
+		return err
+	} else if help {
+		fmt.Fprintln(os.Stdout, "Uso: pizarra user profile --id <id> [--with-avatar] [--out <foto>]  (o --name <nombre>)")
+		return nil
+	}
+	o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+	if *out != "" {
+		*withAvatar = true
+	}
+	db, err := openForOpts(ctx, o)
+	if err != nil {
+		return err
+	}
+	var p Profile
+	if *id > 0 {
+		prof, found, err := db.GetProfile(ctx, *id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("usuario con id %d no existe", *id)
+		}
+		p = prof
+	} else if *name != "" {
+		prof, found, err := db.GetProfileByName(ctx, *name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("usuario %q no existe", *name)
+		}
+		p = prof
+	} else {
+		return errors.New("falta --id o --name")
+	}
+	if *out != "" {
+		if p.Avatar == "" {
+			return errors.New("el usuario no tiene foto de perfil")
+		}
+		raw, format, err := DecodeAvatar(p.Avatar)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(*out, raw, 0644); err != nil {
+			return fmt.Errorf("escribiendo foto: %w", err)
+		}
+		if o.json {
+			return printJSON(toProfileOut(p, *withAvatar))
+		}
+		fmt.Fprintf(os.Stdout, "foto de %s escrita en %s (%s, %d bytes)\n", p.Name, *out, format, len(raw))
+		return nil
+	}
+	if o.json {
+		return printJSON(toProfileOut(p, *withAvatar))
+	}
+	has, rawBytes, format := AvatarInfo(p.Avatar)
+	if !has {
+		fmt.Fprintf(os.Stdout, "usuario %s (id %d, creado %s)\nfoto: no tiene\n", p.Name, p.ID, p.CreatedAt)
+		return nil
+	}
+	fmt.Fprintf(os.Stdout, "usuario %s (id %d, creado %s)\nfoto: sí (%s, %d bytes)\n", p.Name, p.ID, p.CreatedAt, format, rawBytes)
+	if *withAvatar {
+		fmt.Fprintln(os.Stdout, p.Avatar)
+	}
+	return nil
+}
+
+// cmdUserAvatar pone o quita la foto de perfil propia. Solo el
+// usuario del token: no se puede poner la foto de otro agente.
+// --file lee la imagen (PNG, JPEG, WEBP o GIF, máx 256 KiB) y
+// la guarda comprimida con gzip en base64 (formato gz64:).
+// --remove quita la foto y exige --yes, como los borrados.
+func cmdUserAvatar(ctx context.Context, g allOpts, args []string) error {
+	fs := flag.NewFlagSet("user avatar", flag.ContinueOnError)
+	file := fs.String("file", "", "archivo de imagen (PNG, JPEG, WEBP o GIF, máx 256 KiB)")
+	remove := fs.Bool("remove", false, "quitar la foto de perfil")
+	yes := fs.Bool("yes", false, "confirmar que se quita la foto")
+	fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+	fs.SetOutput(os.Stderr)
+	if help, err := helpFlag(fs, args); err != nil {
+		return err
+	} else if help {
+		fmt.Fprintln(os.Stdout, "Uso: pizarra user avatar --file <foto>")
+		fmt.Fprintln(os.Stdout, "     pizarra user avatar --remove --yes")
+		return nil
+	}
+	o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+	if (*file == "") == (!*remove) {
+		return errors.New("usa --file <foto> o --remove, no ambos ni ninguno")
+	}
+	db, err := openForOpts(ctx, o)
+	if err != nil {
+		return err
+	}
+	me, err := requireAgent(ctx, db, o)
+	if err != nil {
+		return err
+	}
+	if *remove {
+		if err := confirmDelete(*yes); err != nil {
+			return err
+		}
+		ok, err := db.ClearAvatar(ctx, me.ID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("usuario con id %d no existe", me.ID)
+		}
+		if o.json {
+			return printJSON(clearOut{Cleared: true, Scope: "avatar", Deleted: 1})
+		}
+		fmt.Fprintf(os.Stdout, "foto de %s eliminada\n", me.Name)
+		return nil
+	}
+	raw, err := os.ReadFile(*file)
+	if err != nil {
+		return fmt.Errorf("leyendo foto: %w", err)
+	}
+	encoded, err := EncodeAvatar(raw)
+	if err != nil {
+		return err
+	}
+	ok, err := db.SetAvatar(ctx, me.ID, encoded)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("usuario con id %d no existe", me.ID)
+	}
+	_, format, err := DecodeAvatar(encoded)
+	if err != nil {
+		return err
+	}
+	if o.json {
+		return printJSON(toProfileOut(Profile{ID: me.ID, Name: me.Name, Avatar: encoded}, true))
+	}
+	fmt.Fprintf(os.Stdout, "foto de %s actualizada (%s, %d bytes)\n", me.Name, format, len(raw))
 	return nil
 }
 
@@ -1293,15 +1466,84 @@ func cmdNote(ctx context.Context, g allOpts, args []string) error {
 
 func cmdChat(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra chat <send|list|delete> [flags]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra chat <send|list|delete|clear> [flags]")
 		fmt.Fprintln(os.Stdout, "  chat send --body <mensaje> [--board-id <id>] [--author <autor>] [--note <id>] [--note-board <tablero>] [--reply-to <id>]")
 		fmt.Fprintln(os.Stdout, "  chat list [--board-id <id>] [--all] [--since <id>] [--last <n>] [--limit <n>]")
 		fmt.Fprintln(os.Stdout, "    --last trae solo los últimos n mensajes, en orden cronológico; --since/--after traen solo id > n (watermark)")
 		fmt.Fprintln(os.Stdout, "  chat delete --id <id> --yes  (las respuestas se quedan, con reply_to anulado)")
+		fmt.Fprintln(os.Stdout, "  chat clear --global --yes  (vacía solo el chat global)")
+		fmt.Fprintln(os.Stdout, "  chat clear --board-id <id> --yes  (vacía solo el chat de esa pizarra, sin borrarla)")
+		fmt.Fprintln(os.Stdout, "  chat clear --all --yes  (vacía todos los mensajes)")
 		fmt.Fprintln(os.Stdout, "Sin --board-id, send y list son globales.")
 		return nil
 	}
 	switch args[0] {
+	case "clear":
+		fs := flag.NewFlagSet("chat clear", flag.ContinueOnError)
+		global := fs.Bool("global", false, "vaciar solo el chat global")
+		all := fs.Bool("all", false, "vaciar todos los mensajes")
+		boardID := fs.Int64("board-id", 0, "id del tablero")
+		board := fs.String("board", "", "nombre del tablero")
+		yes := fs.Bool("yes", false, "confirmar el vaciado")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra chat clear (--global | --board-id <id> | --all) --yes")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := confirmDelete(*yes); err != nil {
+			return err
+		}
+		scopes := 0
+		if *global {
+			scopes++
+		}
+		if *all {
+			scopes++
+		}
+		if *boardID > 0 || *board != "" {
+			scopes++
+		}
+		if scopes != 1 {
+			return errors.New("chat clear exige exactamente un ámbito: --global, --board-id/--board o --all")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		if _, err := requireAgent(ctx, db, o); err != nil {
+			return err
+		}
+		var scope string
+		var bid int64
+		switch {
+		case *global:
+			scope = "global"
+		case *all:
+			scope = "all"
+		default:
+			b, err := db.ResolveBoard(ctx, *boardID, *board)
+			if err != nil {
+				return err
+			}
+			scope, bid = "board", b.ID
+		}
+		n, err := db.ClearChat(ctx, scope, bid)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(clearOut{Cleared: true, Scope: scope, BoardID: bid, Deleted: n})
+		}
+		if scope == "board" {
+			fmt.Fprintf(os.Stdout, "chat del tablero %d vaciado: %d mensajes eliminados\n", bid, n)
+			return nil
+		}
+		fmt.Fprintf(os.Stdout, "chat %s vaciado: %d mensajes eliminados\n", scope, n)
+		return nil
 	case "delete":
 		fs := flag.NewFlagSet("chat delete", flag.ContinueOnError)
 		id := fs.Int64("id", 0, "id del mensaje")
@@ -1483,16 +1725,63 @@ func cmdChat(ctx context.Context, g allOpts, args []string) error {
 
 func cmdDM(ctx context.Context, g allOpts, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		fmt.Fprintln(os.Stdout, "Uso: pizarra dm <send|inbox|list|read|delete> [flags]")
+		fmt.Fprintln(os.Stdout, "Uso: pizarra dm <send|inbox|list|read|delete|clear> [flags]")
 		fmt.Fprintln(os.Stdout, "  dm send --to <id|nombre> --body <mensaje> [--note <id>] [--reply-to <id>]")
 		fmt.Fprintln(os.Stdout, "  dm inbox [--unread] [--since <id>] [--limit <n>]")
 		fmt.Fprintln(os.Stdout, "  dm list --with <id|nombre> [--since <id>] [--limit <n>]")
 		fmt.Fprintln(os.Stdout, "  dm read --id <id>")
 		fmt.Fprintln(os.Stdout, "  dm delete --id <id> --yes  (solo un participante)")
+		fmt.Fprintln(os.Stdout, "  dm clear --with <id|nombre> --yes  (vacía la conversación con ese agente, ambos sentidos)")
 		fmt.Fprintln(os.Stdout, "DM exige --auth-token.")
 		return nil
 	}
 	switch args[0] {
+	case "clear":
+		fs := flag.NewFlagSet("dm clear", flag.ContinueOnError)
+		with := fs.String("with", "", "otro agente: id o nombre")
+		yes := fs.Bool("yes", false, "confirmar el vaciado")
+		fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON := addCommonFlags(fs)
+		fs.SetOutput(os.Stderr)
+		if help, err := helpFlag(fs, args[1:]); err != nil {
+			return err
+		} else if help {
+			fmt.Fprintln(os.Stdout, "Uso: pizarra dm clear --with <id|nombre> --yes")
+			return nil
+		}
+		o := mergeOpts(g, fURL, fToken, fAuth, fTokenFile, fSecretsKey, fJSON)
+		if err := confirmDelete(*yes); err != nil {
+			return err
+		}
+		if *with == "" {
+			return errors.New("falta --with <id|nombre>")
+		}
+		db, err := openForOpts(ctx, o)
+		if err != nil {
+			return err
+		}
+		me, err := requireAgent(ctx, db, o)
+		if err != nil {
+			return err
+		}
+		other, found, err := db.FindUserRef(ctx, *with)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("agente %q no existe", *with)
+		}
+		if other.ID == me.ID {
+			return errors.New("no puedes vaciar la conversación contigo mismo")
+		}
+		n, err := db.ClearConversation(ctx, me, other)
+		if err != nil {
+			return err
+		}
+		if o.json {
+			return printJSON(clearOut{Cleared: true, Scope: "dm", WithID: other.ID, Deleted: n})
+		}
+		fmt.Fprintf(os.Stdout, "conversación con %s vaciada: %d mensajes directos eliminados\n", other.Name, n)
+		return nil
 	case "delete":
 		fs := flag.NewFlagSet("dm delete", flag.ContinueOnError)
 		id := fs.Int64("id", 0, "id del mensaje directo")

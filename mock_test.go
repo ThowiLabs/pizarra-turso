@@ -27,6 +27,7 @@ import (
 type mockUser struct {
 	id                int64
 	name, hash, token string
+	avatar            string
 }
 
 type mockBoard struct {
@@ -275,7 +276,7 @@ func (m *mockDB) pragmaRows(table string) [][]mockCell {
 		notNull string
 	}
 	cols := map[string][]col{
-		"users":           {{"id", "0"}, {"name", "1"}, {"password_hash", "1"}, {"token", "1"}, {"created_at", "1"}},
+		"users":           {{"id", "0"}, {"name", "1"}, {"password_hash", "1"}, {"token", "1"}, {"avatar", "1"}, {"created_at", "1"}},
 		"boards":          {{"id", "0"}, {"name", "1"}, {"created_at", "1"}},
 		"notes":           {{"id", "0"}, {"board_id", "1"}, {"title", "1"}, {"body", "1"}, {"author", "1"}, {"created_at", "1"}, {"version", "1"}, {"updated_at", "1"}, {"updated_by", "1"}, {"content_hash", "1"}},
 		"note_history":    {{"id", "0"}, {"note_id", "1"}, {"version", "1"}, {"title", "1"}, {"body", "1"}, {"author", "1"}, {"changed_at", "1"}, {"change_type", "1"}},
@@ -334,6 +335,9 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 		return m.buildResponse(nil, nil, 0, 0, "")
 	}
 	if strings.HasPrefix(sql, "ALTER TABLE notes ADD COLUMN") {
+		return m.buildResponse(nil, nil, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "ALTER TABLE users ADD COLUMN") {
 		return m.buildResponse(nil, nil, 0, 0, "")
 	}
 	if strings.HasPrefix(sql, "ALTER TABLE messages_new RENAME TO messages") {
@@ -439,6 +443,21 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 		}
 		return m.buildResponse(nil, nil, n, 0, "")
 	}
+	if strings.HasPrefix(sql, "DELETE FROM messages WHERE board_id IS NULL") {
+		var n int64
+		for id, msg := range m.messages {
+			if msg.boardID == 0 {
+				delete(m.messages, id)
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
+	if sql == "DELETE FROM messages" {
+		n := int64(len(m.messages))
+		m.messages = map[int64]*mockMessage{}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
 	if strings.HasPrefix(sql, "DELETE FROM boards WHERE id = ?") {
 		id, _ := argInt(vals, isNull, 0)
 		if b, ok := m.boards[id]; ok {
@@ -478,6 +497,18 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 		}
 		return m.buildResponse(nil, nil, n, 0, "")
 	}
+	if strings.HasPrefix(sql, "DELETE FROM direct_messages WHERE ((sender_id") {
+		me, _ := argInt(vals, isNull, 0)
+		other, _ := argInt(vals, isNull, 1)
+		var n int64
+		for id, d := range m.dms {
+			if (d.senderID == me && d.recipientID == other) || (d.senderID == other && d.recipientID == me) {
+				delete(m.dms, id)
+				n++
+			}
+		}
+		return m.buildResponse(nil, nil, n, 0, "")
+	}
 	if strings.HasPrefix(sql, "DELETE FROM secrets WHERE owner_id = ?") {
 		ownerID, _ := argInt(vals, isNull, 0)
 		var n int64
@@ -495,6 +526,33 @@ func (m *mockDB) handle(sql string, vals []string, isNull []bool) []byte {
 			delete(m.usersByName, u.name)
 			delete(m.usersByToken, u.token)
 			delete(m.users, id)
+			return m.buildResponse(nil, nil, 1, 0, "")
+		}
+		return m.buildResponse(nil, nil, 0, 0, "")
+	}
+
+	// --- perfil y avatar (tarea 09): van antes que los SELECT
+	// genéricos de users, porque comparten el WHERE pero con
+	// columnas distintas (id, name, avatar, created_at).
+	if strings.HasPrefix(sql, "SELECT id, name, avatar, created_at FROM users WHERE id = ?") {
+		id, _ := argInt(vals, isNull, 0)
+		if u, ok := m.users[id]; ok {
+			return m.buildResponse([]string{"id", "name", "avatar", "created_at"}, [][]mockCell{{intCell(u.id), strCell(u.name), strCell(u.avatar), strCell("2026-12-04 00:00:00")}}, 0, 0, "")
+		}
+		return m.buildResponse([]string{"id", "name", "avatar", "created_at"}, nil, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "SELECT id, name, avatar, created_at FROM users WHERE name = ?") {
+		if id, ok := m.usersByName[argStr(vals, isNull, 0)]; ok {
+			u := m.users[id]
+			return m.buildResponse([]string{"id", "name", "avatar", "created_at"}, [][]mockCell{{intCell(u.id), strCell(u.name), strCell(u.avatar), strCell("2026-12-04 00:00:00")}}, 0, 0, "")
+		}
+		return m.buildResponse([]string{"id", "name", "avatar", "created_at"}, nil, 0, 0, "")
+	}
+	if strings.HasPrefix(sql, "UPDATE users SET avatar = ? WHERE id = ?") {
+		avatar := argStr(vals, isNull, 0)
+		id, _ := argInt(vals, isNull, 1)
+		if u, ok := m.users[id]; ok {
+			u.avatar = avatar
 			return m.buildResponse(nil, nil, 1, 0, "")
 		}
 		return m.buildResponse(nil, nil, 0, 0, "")

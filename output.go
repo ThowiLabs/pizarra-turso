@@ -177,6 +177,38 @@ type deleteOut struct {
 	ID      int64 `json:"id"`
 }
 
+// clearOut es la respuesta JSON de los vaciados de chat.
+// scope: global, board o all en chat; en DM es "dm".
+type clearOut struct {
+	Cleared bool   `json:"cleared"`
+	Scope   string `json:"scope"`
+	BoardID int64  `json:"board_id,omitempty"`
+	WithID  int64  `json:"with_id,omitempty"`
+	Deleted int64  `json:"deleted"`
+}
+
+// profileOut es la respuesta JSON de user profile. Avatar solo
+// con --with-avatar: sin él, solo has_avatar, avatar_bytes y
+// avatar_format, para no volcar el base64 en cada consulta.
+type profileOut struct {
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	HasAvatar    bool   `json:"has_avatar"`
+	AvatarBytes  int64  `json:"avatar_bytes"`
+	AvatarFormat string `json:"avatar_format,omitempty"`
+	Avatar       string `json:"avatar,omitempty"`
+	CreatedAt    string `json:"created_at"`
+}
+
+func toProfileOut(p Profile, withAvatar bool) profileOut {
+	has, rawBytes, format := AvatarInfo(p.Avatar)
+	out := profileOut{ID: p.ID, Name: p.Name, HasAvatar: has, AvatarBytes: rawBytes, AvatarFormat: format, CreatedAt: p.CreatedAt}
+	if withAvatar && p.Avatar != "" {
+		out.Avatar = p.Avatar
+	}
+	return out
+}
+
 func toBoardOut(b Board) boardOut {
 	return boardOut{ID: b.ID, Name: b.Name, CreatedAt: b.CreatedAt}
 }

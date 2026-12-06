@@ -56,6 +56,9 @@ func OpenDB(ctx context.Context, cfg Config) (*DB, error) {
 	if err := db.migrateNotesVersioning(ctx); err != nil {
 		return nil, err
 	}
+	if err := db.migrateUsersAvatar(ctx); err != nil {
+		return nil, err
+	}
 	if err := db.EnsureColumns(ctx); err != nil {
 		return nil, err
 	}
@@ -119,6 +122,25 @@ func (db *DB) migrateNotesVersioning(ctx context.Context) error {
 		if _, err := db.client.Execute(ctx, "INSERT INTO note_history (note_id, version, title, body, author, changed_at, change_type) VALUES (?, 1, ?, ?, ?, ?, 'created')", id, title, body, author, createdAt); err != nil {
 			return fmt.Errorf("historial de nota %d: %w", id, err)
 		}
+	}
+	return nil
+}
+
+// migrateUsersAvatar añade a users la columna avatar (tarea 09) a
+// bases creadas con el esquema viejo, sin perder datos. Si ya
+// existe (base nueva), no hace nada. Idempotente.
+func (db *DB) migrateUsersAvatar(ctx context.Context) error {
+	res, err := db.client.Query(ctx, `SELECT name FROM pragma_table_info('users')`)
+	if err != nil {
+		return fmt.Errorf("comprobando columnas de users: %w", err)
+	}
+	for _, row := range res.Rows {
+		if len(row) > 0 && row[0].String() == "avatar" {
+			return nil
+		}
+	}
+	if _, err := db.client.Execute(ctx, "ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("añadiendo users.avatar: %w", err)
 	}
 	return nil
 }
@@ -210,7 +232,7 @@ func truncateStmt(s string) string {
 
 // requiredColumns es lo que debe existir tras aplicar el esquema.
 var requiredColumns = map[string][]string{
-	"users":           {"id", "name", "password_hash", "token", "created_at"},
+	"users":           {"id", "name", "password_hash", "token", "avatar", "created_at"},
 	"boards":          {"id", "name", "created_at"},
 	"notes":           {"id", "board_id", "title", "body", "author", "created_at", "version", "updated_at", "updated_by", "content_hash"},
 	"note_history":    {"id", "note_id", "version", "title", "body", "author", "changed_at", "change_type"},
@@ -357,6 +379,78 @@ func (db *DB) FindUserRef(ctx context.Context, ref string) (User, bool, error) {
 		return db.FindUserByID(ctx, id)
 	}
 	return db.FindUserByName(ctx, ref)
+}
+
+// Profile es el perfil público de un usuario: sin hash ni token.
+// Avatar es el valor guardado ("gz64:..." o "" si no tiene foto).
+type Profile struct {
+	ID        int64
+	Name      string
+	Avatar    string
+	CreatedAt string
+}
+
+// GetProfile busca el perfil de un usuario por id. found=false
+// si no existe. Lee avatar en una consulta propia para no tocar
+// los SELECT de auth (FindUserBy*), que no necesitan la foto.
+func (db *DB) GetProfile(ctx context.Context, id int64) (Profile, bool, error) {
+	res, err := db.client.Query(ctx, "SELECT id, name, avatar, created_at FROM users WHERE id = ?", id)
+	if err != nil {
+		return Profile{}, false, err
+	}
+	if len(res.Rows) == 0 {
+		return Profile{}, false, nil
+	}
+	row := res.Rows[0]
+	if len(row) < 4 {
+		return Profile{}, false, errors.New("fila de perfil incompleta")
+	}
+	uid, err := row[0].Int64()
+	if err != nil {
+		return Profile{}, false, err
+	}
+	return Profile{ID: uid, Name: row[1].String(), Avatar: row[2].String(), CreatedAt: row[3].String()}, true, nil
+}
+
+// GetProfileByName busca el perfil de un usuario por nombre.
+func (db *DB) GetProfileByName(ctx context.Context, name string) (Profile, bool, error) {
+	res, err := db.client.Query(ctx, "SELECT id, name, avatar, created_at FROM users WHERE name = ?", name)
+	if err != nil {
+		return Profile{}, false, err
+	}
+	if len(res.Rows) == 0 {
+		return Profile{}, false, nil
+	}
+	row := res.Rows[0]
+	if len(row) < 4 {
+		return Profile{}, false, errors.New("fila de perfil incompleta")
+	}
+	uid, err := row[0].Int64()
+	if err != nil {
+		return Profile{}, false, err
+	}
+	return Profile{ID: uid, Name: row[1].String(), Avatar: row[2].String(), CreatedAt: row[3].String()}, true, nil
+}
+
+// SetAvatar guarda la foto de perfil de un usuario (valor ya
+// codificado con EncodeAvatar). found=false si no existe.
+func (db *DB) SetAvatar(ctx context.Context, id int64, encoded string) (bool, error) {
+	if _, found, err := db.FindUserByID(ctx, id); err != nil {
+		return false, err
+	} else if !found {
+		return false, nil
+	}
+	res, err := db.client.Execute(ctx, "UPDATE users SET avatar = ? WHERE id = ?", encoded, id)
+	if err != nil {
+		return false, err
+	}
+	return res.Affected > 0, nil
+}
+
+// ClearAvatar quita la foto de perfil (avatar a ""). found=false
+// si el usuario no existe.
+func (db *DB) ClearAvatar(ctx context.Context, id int64) (bool, error) {
+	return db.SetAvatar(ctx, id, "")
 }
 
 // --- tableros ---
@@ -1183,4 +1277,41 @@ func (db *DB) DeleteMessage(ctx context.Context, id int64) (bool, error) {
 		return false, err
 	}
 	return res.Affected > 0, nil
+}
+
+// ClearChat vacía el chat de un ámbito y devuelve cuántos
+// mensajes borró. scope es "global" (board_id IS NULL),
+// "board" (solo boardID, que debe existir) o "all" (todos).
+// No toca notas ni tableros: solo mensajes. Las respuestas no
+// dejan huérfanos: una respuesta solo puede apuntar a un mensaje
+// de su mismo ámbito (lo valida SendMessage), así que al vaciar
+// un ámbito se van también sus respuestas.
+func (db *DB) ClearChat(ctx context.Context, scope string, boardID int64) (int64, error) {
+	switch scope {
+	case "global":
+		res, err := db.client.Execute(ctx, "DELETE FROM messages WHERE board_id IS NULL")
+		if err != nil {
+			return 0, err
+		}
+		return res.Affected, nil
+	case "board":
+		if _, found, err := db.GetBoardByID(ctx, boardID); err != nil {
+			return 0, err
+		} else if !found {
+			return 0, fmt.Errorf("tablero con id %d no existe", boardID)
+		}
+		res, err := db.client.Execute(ctx, "DELETE FROM messages WHERE board_id = ?", boardID)
+		if err != nil {
+			return 0, err
+		}
+		return res.Affected, nil
+	case "all":
+		res, err := db.client.Execute(ctx, "DELETE FROM messages")
+		if err != nil {
+			return 0, err
+		}
+		return res.Affected, nil
+	default:
+		return 0, fmt.Errorf("ámbito de chat desconocido %q", scope)
+	}
 }

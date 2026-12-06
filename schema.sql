@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS users (
     name          TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     token         TEXT NOT NULL UNIQUE,
+    avatar        TEXT NOT NULL DEFAULT '',
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
